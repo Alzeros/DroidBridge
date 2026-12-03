@@ -1724,6 +1724,7 @@
 <script>
 const $ = s => document.querySelector(s);
 const TOKEN = document.querySelector('meta[name="pd-token"]')?.content || '';
+const API_HEADERS = {'X-DroidBridge-Token': TOKEN};
 const URL_PARAMS = new URLSearchParams(location.search);
 const PHONE_WINDOW_SESSION = (URL_PARAMS.get('phone_window') || '').trim();
 const IS_PHONE_POPOUT = !!PHONE_WINDOW_SESSION;
@@ -1863,14 +1864,13 @@ function logBatch(items){
 function log(msg, type='info'){
   logBatch([{msg, type}]);
 }
-async function api(path, body){
-  const headers = {'X-DroidBridge-Token': TOKEN};
-  const opt = body === undefined ? {headers} : {
+async function api(path, body, {keepalive = false} = {}){
+  const opt = body === undefined ? {headers: API_HEADERS} : {
     method: 'POST',
-    headers: {...headers, 'Content-Type': 'application/json'},
+    headers: {...API_HEADERS, 'Content-Type': 'application/json'},
     body: JSON.stringify(body)
   };
-  const r = await fetch(path, opt);
+  const r = await fetch(path, {...opt, keepalive});
   return r.json();
 }
 function colorOf(name){
@@ -2312,6 +2312,26 @@ function renderSpark(){
 }
 
 /* Apps Grid */
+function appIconMarkup(app, avatar = false){
+  if(!app?.exists) return '';
+  const url = '/api/app/icon?' + new URLSearchParams({id: app.id, v: app.resolved_exe || app.exe});
+  const attributes = avatar ? `class="avatar-img" onload="this.parentElement?.classList.add('has-icon')"` : '';
+  return `<img ${attributes} data-app-icon="${esc(url)}" alt="">`;
+}
+function loadAppIcons(container){
+  for(const img of container.querySelectorAll('img[data-app-icon]')){
+    fetch(img.dataset.appIcon, {headers: API_HEADERS}).then(response => {
+      if(!response.ok) throw new Error('应用图标不可用');
+      return response.blob();
+    }).then(blob => {
+      if(!img.isConnected) return;
+      const url = URL.createObjectURL(blob);
+      img.addEventListener('load', () => URL.revokeObjectURL(url), {once:true});
+      img.addEventListener('error', () => { URL.revokeObjectURL(url); img.remove(); }, {once:true});
+      img.src = url;
+    }).catch(() => img.remove());
+  }
+}
 function appMatches(a){
   if(APP_FILTER === 'running' && !(a.running || a.profile_running)) return false;
   if(APP_FILTER === 'issue' && a.exists) return false;
@@ -2397,9 +2417,7 @@ function renderGrid(){
       statusParts.push(`<span class="status-pill running"${runTip}><span class="run-dot"></span>运行中</span>`);
     }
 
-    const iconImg = a.exists
-      ? `<img class="avatar-img" src="/api/app/icon?id=${encodeURIComponent(a.id)}&v=${encodeURIComponent(a.resolved_exe)}&token=${encodeURIComponent(TOKEN)}" alt="" onload="this.parentElement.classList.add('has-icon')" onerror="this.remove()">`
-      : '';
+    const iconImg = appIconMarkup(a, true);
     return `<div class="card${isRunning?' running':''}${a.exists?'':' invalid'}" data-id="${esc(a.id)}">
       <div class="avatar" style="background:${colorOf(a.name)}">${iconImg}<span class="avatar-letter">${esc(initial(a.name))}</span></div>
       <div class="card-main" title="${esc(a.exe)}">
@@ -2429,6 +2447,7 @@ function renderGrid(){
       </div>
     </div>`;
   }).join('');
+  loadAppIcons(grid);
   prevIds = newIds;
 }
 
@@ -2657,9 +2676,7 @@ function syncConnAppFilterOptions(list, appStats){
   sel.value = CONN_APP_FILTER;
 }
 function renderIdleGroupHtml(st, since){
-  const iconImg = st.app && st.app.exists
-    ? `<img src="/api/app/icon?id=${encodeURIComponent(st.app.id)}&v=${encodeURIComponent(st.app.resolved_exe || st.app.exe)}&token=${encodeURIComponent(TOKEN)}" alt="" onerror="this.remove()">`
-    : '';
+  const iconImg = appIconMarkup(st.app);
   const headTitle = [
     st.sub || st.title,
     st.childProcs.size ? `含子进程: ${[...st.childProcs].join(', ')}` : '',
@@ -2846,9 +2863,7 @@ function renderConnections(){
     const gCumTx = cum ? cum.tx : g.tx;
     const gCumRx = cum ? cum.rx : g.rx;
     const gLive = gTxBps > 0 || gRxBps > 0;
-    const iconImg = g.app && g.app.exists
-      ? `<img src="/api/app/icon?id=${encodeURIComponent(g.app.id)}&v=${encodeURIComponent(g.app.resolved_exe || g.app.exe)}&token=${encodeURIComponent(TOKEN)}" alt="" onerror="this.remove()">`
-      : '';
+    const iconImg = appIconMarkup(g.app);
     const headTitle = [
       g.sub || g.title,
       g.childProcs.size ? `含子进程: ${[...g.childProcs].join(', ')}` : '',
@@ -2885,6 +2900,7 @@ function renderConnections(){
       + idleApps.map(st => renderIdleGroupHtml(st, since)).join('')
     : '';
   body.innerHTML = activeHtml + idleHtml;
+  loadAppIcons(body);
 }
 function applyConnsSnapshot(r){
   ACTIVE_CONNS = {
@@ -3946,8 +3962,8 @@ function connectPhoneWs(){
   }
   clearTimeout(PHONE_RECONNECT_TIMER);
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const url = `${proto}//${location.host}/api/phone/ws?token=${encodeURIComponent(TOKEN)}&session=${encodeURIComponent(PHONE_SESSION_ID)}`;
-  const ws = new WebSocket(url);
+  const url = `${proto}//${location.host}/api/phone/ws?session=${encodeURIComponent(PHONE_SESSION_ID)}`;
+  const ws = new WebSocket(url, ['droidbridge', `auth.${TOKEN}`]);
   ws.binaryType = 'arraybuffer';
   PHONE_WS = ws;
 
@@ -4275,6 +4291,11 @@ async function openPhoneAppWindow(pkg, name, presetOverride){
       return;
     }
     if(r.status && Array.isArray(r.status.sessions)) PHONE_STATUS.sessions = r.status.sessions;
+    if(r.window_error){
+      toast(r.window_error, {type:'err'});
+      refresh();
+      return;
+    }
     toast(r.focused_existing ? `已切换到 ${name || pkg} 窗口` : `已在独立窗口打开 ${name || pkg}`, {type:'ok'});
     log(`独立窗口打开手机应用：${name || pkg} (${pkg} · ${preset})`, 'ok');
     refresh();
@@ -4501,7 +4522,7 @@ async function uploadPhoneFiles(fileList){
       const qs = new URLSearchParams({name: file.name, serial, action: 'auto'}).toString();
       const resp = await fetch('/api/phone/upload?' + qs, {
         method: 'POST',
-        headers: {'X-DroidBridge-Token': TOKEN, 'Content-Type': 'application/octet-stream'},
+        headers: {...API_HEADERS, 'Content-Type': 'application/octet-stream'},
         body: file,
       });
       const r = await resp.json();
@@ -5690,11 +5711,9 @@ document.addEventListener('keydown', e => {
   else if(e.key === '4'){ setActiveView('settings'); }
 });
 window.addEventListener('beforeunload', () => {
-  if(IS_PHONE_POPOUT){
-    try{ navigator.sendBeacon('/api/phone/stop?token=' + encodeURIComponent(TOKEN) + '&session=' + encodeURIComponent(PHONE_SESSION_ID), ''); }catch(e){}
-    return;
-  }
-  try{ navigator.sendBeacon('/api/quit?token=' + encodeURIComponent(TOKEN), ''); }catch(e){}
+  const path = IS_PHONE_POPOUT ? '/api/phone/stop' : '/api/quit';
+  const body = IS_PHONE_POPOUT ? {session: PHONE_SESSION_ID} : {};
+  api(path, body, {keepalive: true}).catch(() => {});
 });
 
 if(IS_PHONE_POPOUT){

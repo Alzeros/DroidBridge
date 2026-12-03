@@ -83,6 +83,8 @@ const adbState = {
   error: '',
 };
 
+const desktopToken = 'ui-test-token';
+
 function findBrowser() {
   const browser = process.env.DROIDBRIDGE_TEST_BROWSER || browserCandidates.find((candidate) => candidate && requireExists(candidate));
   assert.ok(browser, 'Chrome or Edge is required for UI tests');
@@ -94,7 +96,7 @@ function requireExists(filePath) {
 }
 
 async function startServer() {
-  const html = await readFile(path.join(root, 'index.html'), 'utf8');
+  const html = (await readFile(path.join(root, 'index.html'), 'utf8')).replace('__DROIDBRIDGE_TOKEN__', desktopToken);
   const iconSvg = await readFile(path.join(root, 'droidbridge.svg'));
   const iconPng = await readFile(path.join(root, 'droidbridge.png'));
   const iconIco = await readFile(path.join(root, 'droidbridge.ico'));
@@ -292,6 +294,11 @@ async function startServer() {
       return;
     }
     if (url.pathname === '/api/app/icon') {
+      requests.push({ path: url.pathname, hasUrlToken: url.searchParams.has('token') });
+      if (url.searchParams.has('token') || req.headers['x-droidbridge-token'] !== desktopToken) {
+        res.writeHead(403).end('{}');
+        return;
+      }
       res.setHeader('Content-Type', 'image/png');
       res.end(iconPng);
       return;
@@ -515,7 +522,7 @@ async function startServer() {
       for await (const chunk of req) body += chunk;
       const parsed = body ? JSON.parse(body) : {};
       const sid = parsed.session || url.searchParams.get('session') || 'main';
-      requests.push({ path: url.pathname, session: sid });
+      requests.push({ path: url.pathname, session: sid, hasHeaderToken: req.headers['x-droidbridge-token'] === desktopToken, hasUrlToken: url.searchParams.has('token') });
       if (sid !== 'main') {
         virtualSessions = virtualSessions.filter((s) => s.session_id !== sid);
         res.end(JSON.stringify({ ok: true, status: { ok: true, session_id: sid, running: false, sessions: virtualSessions } }));
@@ -707,7 +714,8 @@ async function startServer() {
       'HTTP/1.1 101 Switching Protocols\r\n'
       + 'Upgrade: websocket\r\n'
       + 'Connection: Upgrade\r\n'
-      + `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
+      + `Sec-WebSocket-Accept: ${accept}\r\n`
+      + 'Sec-WebSocket-Protocol: droidbridge\r\n\r\n'
     );
     wsClients.add(socket);
     const wsUrlObj = new URL(req.url, 'http://127.0.0.1');
@@ -905,6 +913,12 @@ test('DroidBridge dashboard keeps ADB settings independent from proxy settings',
       phoneHidden: true,
       settingsHidden: true,
     });
+  });
+
+  await t.test('renders application icons without putting the management token in URLs', async () => {
+    await browser.waitFor("document.querySelector('.avatar.has-icon img')?.naturalWidth > 0");
+    assert.ok(requests.some((request) => request.path === '/api/app/icon'));
+    assert.ok(requests.every((request) => !request.hasUrlToken));
   });
 
   await t.test('stacks rows vertically and aligns right action columns when only one row has a note', async () => {
@@ -2009,6 +2023,16 @@ test('DroidBridge dashboard live chain, search, routing feed and undo', { timeou
       const popClip = await waitWs((m) => m.type === 'clipboard' && m.text === '独立窗口中文' && m.paste === true);
       assert.ok(popClip);
       assert.deepEqual(popBrowser.runtimeErrors, []);
+      const beforeUnload = requests.length;
+      await popBrowser.send('Page.navigate', { url: 'about:blank' });
+      const deadlineUnload = Date.now() + 2500;
+      let stopped;
+      while (Date.now() < deadlineUnload && !stopped) {
+        stopped = requests.slice(beforeUnload).find((r) => r.path === '/api/phone/stop' && r.session === 'app_com_follow_clash');
+        if (!stopped) await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      assert.ok(stopped?.hasHeaderToken);
+      assert.equal(stopped.hasUrlToken, false);
     } finally {
       await popBrowser.close();
     }

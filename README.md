@@ -26,7 +26,7 @@ Python 纯标准库实现，零第三方依赖。
   - 自动提取目标 `.exe` 的真实图标展示在应用卡片上（失败时自动回退为首字母头像）。
   - 使用 `Toolhelp32` + `QueryFullProcessImageNameW` 进程全路径枚举运行状态，不闪黑框。
 - **本地接口防护**
-  - 每次启动生成随机 `API_TOKEN`，校验 `Host`、`Origin` 与 `X-DroidBridge-Token`。
+  - 控制台只向 DroidBridge 启动的独立 Chrome 或 Edge 实例发放本次运行的管理令牌。管理接口同时校验令牌和请求所用的浏览器进程。重复启动通过 Windows 事件唤起现有窗口，运行状态文件只保存控制地址和 PID。
 
 ---
 

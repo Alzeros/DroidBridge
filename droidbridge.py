@@ -142,7 +142,11 @@ _quit_timer: threading.Timer | None = None
 _picker_lock = threading.Lock()
 _icon_lock = threading.Lock()
 _icon_cache: dict[tuple[str, int], bytes | None] = {}
-_ui_browser_pids: set[int] = set()
+_desktop_lock = threading.Lock()
+_main_window_lock = threading.Lock()
+_main_window_pending_until = 0.0
+_desktop_job: win32_local.BrowserJob | None = None
+_desktop_profile: tempfile.TemporaryDirectory | None = None
 _proxy_server = None
 _proxy_thread = None
 MAX_PROXY_EVENTS = 300
@@ -930,14 +934,13 @@ else:
     _kernel32 = None
 
 
-_procs_cache = {"t": 0.0, "v": {}, "parents": {}}
+_procs_cache = {"t": 0.0, "v": {}}
 
 
 def invalidate_process_cache():
     with _procs_lock:
         _procs_cache["t"] = 0.0
         _procs_cache["v"] = {}
-        _procs_cache["parents"] = {}
 
 
 def process_map():
@@ -956,7 +959,6 @@ def process_map():
 
         snap = _kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
         procs = {}
-        parents = {}
         if snap and snap != INVALID_HANDLE_VALUE:
             entry = PROCESSENTRY32W()
             entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
@@ -965,31 +967,13 @@ def process_map():
                 while more:
                     exe_name = entry.szExeFile.lower()
                     procs.setdefault(exe_name, []).append(entry.th32ProcessID)
-                    parents[entry.th32ProcessID] = entry.th32ParentProcessID
                     more = _kernel32.Process32NextW(snap, ctypes.byref(entry))
             finally:
                 _kernel32.CloseHandle(snap)
         if procs:
             _procs_cache["t"] = started
             _procs_cache["v"] = procs
-            _procs_cache["parents"] = parents
         return procs
-
-
-def _ui_browser_process_ids():
-    """Return the DroidBridge browser process tree to exclude from app checks."""
-    if not _ui_browser_pids:
-        return set()
-    parents = _procs_cache.get("parents", {})
-    ignored = set(_ui_browser_pids)
-    changed = True
-    while changed:
-        changed = False
-        for pid, parent_pid in parents.items():
-            if pid not in ignored and parent_pid in ignored:
-                ignored.add(pid)
-                changed = True
-    return ignored
 
 
 def _query_process_path(pid: int) -> tuple[str | None, int]:
@@ -1023,9 +1007,9 @@ def running_lines(exe: str):
             os.path.normcase(os.path.realpath(exe)),
         }
         matches = []
-        ignored_pids = _ui_browser_process_ids()
+        desktop = _desktop_job
         for pid in pids:
-            if pid in ignored_pids:
+            if desktop is not None and desktop.contains(pid):
                 continue
             proc_path, err = _query_process_path(pid)
             if proc_path:
@@ -2683,6 +2667,12 @@ _phone_mirror = scrcpy_bridge.PhoneMirrorManager(adb_factory=AdbTool)
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
+    def handle(self):
+        try:
+            super().handle()
+        except ConnectionError:
+            pass
+
     def log_message(self, fmt, *args):
         pass
 
@@ -2713,11 +2703,25 @@ class Handler(BaseHTTPRequestHandler):
         port = self.server.server_address[1]
         return origin in {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}
 
-    def _check_token(self, query):
-        token = (self.headers.get("X-DroidBridge-Token") or "").strip()
-        if not token:
-            token = (query.get("token", [""])[0] or "").strip()
-        return bool(token) and secrets.compare_digest(token, API_TOKEN)
+    def _is_desktop_client(self):
+        if not hasattr(self, "_desktop_client"):
+            job = _desktop_job
+            self._desktop_client = False
+            if job is not None:
+                host, port = self.connection.getsockname()[:2]
+                client = conn_tracker.resolve_local_tcp_process(self.client_address, port, server_host=host)
+                self._desktop_client = job.contains(client.pid, created_at=client.created_at)
+        return self._desktop_client
+
+    def _check_token(self, *, websocket=False):
+        if websocket:
+            protocols = [value.strip() for value in self.headers.get("Sec-WebSocket-Protocol", "").split(",")]
+            if WS_PROTOCOL not in protocols:
+                return False
+            token = next((value.removeprefix("auth.") for value in protocols if value.startswith("auth.")), "")
+        else:
+            token = (self.headers.get("X-DroidBridge-Token") or "").strip()
+        return token.isascii() and secrets.compare_digest(token, API_TOKEN) and self._is_desktop_client()
 
     def _read_json_body(self):
         raw_len = self.headers.get("Content-Length")
@@ -2753,8 +2757,6 @@ class Handler(BaseHTTPRequestHandler):
         query = parse_qs(parsed.query)
 
         if parsed.path == "/api/ping":
-            cancel_pending_quit()
-            _last_request = time.time()
             self.send_json({"ok": True, "app": "DroidBridge"})
             return
 
@@ -2764,8 +2766,6 @@ class Handler(BaseHTTPRequestHandler):
             "/icon.svg": (SVG_PATH, "image/svg+xml; charset=utf-8"),
         }
         if parsed.path in static_icons:
-            cancel_pending_quit()
-            _last_request = time.time()
             asset_path, mime = static_icons[parsed.path]
             try:
                 self._write(asset_path.read_bytes(), mime, cache_control="no-cache")
@@ -2774,6 +2774,9 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if parsed.path in ("/", "/index.html"):
+            if not self._check_origin() or not self._is_desktop_client():
+                self.send_json({"ok": False, "error": "请从 DroidBridge 启动器或系统托盘打开控制台"}, 403)
+                return
             cancel_pending_quit()
             _last_request = time.time()
             try:
@@ -2785,7 +2788,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if parsed.path.startswith("/api/"):
-            if not self._check_token(query):
+            if not self._check_origin() or not self._check_token(websocket=parsed.path == "/api/phone/ws"):
                 self.send_json({"ok": False, "error": "unauthorized"}, 403)
                 return
             cancel_pending_quit()
@@ -2840,9 +2843,6 @@ class Handler(BaseHTTPRequestHandler):
                 return
 
             if parsed.path == "/api/phone/ws":
-                if not self._check_origin():
-                    self.send_json({"ok": False, "error": "forbidden origin"}, 403)
-                    return
                 session_id = query.get("session", ["main"])[0]
                 upgrade = (self.headers.get("Upgrade") or "").strip().lower()
                 conn_hdr = (self.headers.get("Connection") or "").lower()
@@ -2857,6 +2857,7 @@ class Handler(BaseHTTPRequestHandler):
                     "Upgrade: websocket\r\n"
                     "Connection: Upgrade\r\n"
                     f"Sec-WebSocket-Accept: {accept}\r\n"
+                    f"Sec-WebSocket-Protocol: {WS_PROTOCOL}\r\n"
                     "\r\n"
                 ).encode("ascii")
                 self.wfile.write(handshake)
@@ -2913,7 +2914,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json({"error": "not found"}, 404)
 
     def do_POST(self):
-        global _last_request
+        global _last_request, _main_window_pending_until
         if not self._check_host() or not self._check_origin():
             self.send_json({"ok": False, "error": "forbidden origin or host"}, 403)
             return
@@ -2922,7 +2923,7 @@ class Handler(BaseHTTPRequestHandler):
         path = parsed.path
         query = parse_qs(parsed.query)
 
-        if not path.startswith("/api/") or not self._check_token(query):
+        if not path.startswith("/api/") or not self._check_token():
             self.send_json({"ok": False, "error": "unauthorized"}, 403)
             return
 
@@ -2978,6 +2979,8 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/quit":
+            with _main_window_lock:
+                _main_window_pending_until = 0.0
             force = bool(body.get("force"))
             if force:
                 cancel_pending_quit()
@@ -3111,20 +3114,26 @@ class Handler(BaseHTTPRequestHandler):
             base_url = f"http://127.0.0.1:{self.server.server_address[1]}/"
             win_url = f"{base_url}?phone_window={session_id}"
             focused = False
+            window_error = ""
             if popout:
                 win_title = f"{name} · DroidBridge 手机应用"
                 focused = focus_window_by_title(win_title)
                 if not focused:
                     open_w = win_w or 510
                     open_h = win_h or 947
-                    open_window(win_url, width=open_w, height=open_h)
-                    _schedule_resize_window(win_title, open_w, open_h)
+                    try:
+                        open_window(win_url, width=open_w, height=open_h)
+                    except OSError as exc:
+                        window_error = str(exc)
+                    else:
+                        _schedule_resize_window(win_title, open_w, open_h)
             self.send_json({
                 "ok": True,
                 "session_id": session_id,
                 "status": st,
                 "window_url": win_url,
                 "focused_existing": focused,
+                "window_error": window_error,
                 "win_w": win_w,
                 "win_h": win_h,
             })
@@ -3454,46 +3463,62 @@ class Handler(BaseHTTPRequestHandler):
 # ------------------------------------------------------------------ main ----
 
 def open_window(url, width=1120, height=780):
-    profile = Path(tempfile.gettempdir()) / "droidbridge_profile"
+    global _desktop_job, _desktop_profile
+    browsers = [browser for browser in BROWSERS if Path(browser).is_file()]
+    if os.name != "nt" or not browsers:
+        raise OSError("打开 DroidBridge 控制台需要 Windows 上的 Chrome 或 Microsoft Edge")
     w = max(320, int(width or 1120))
     h = max(400, int(height or 780))
-    for browser in BROWSERS:
-        if not Path(browser).is_file():
-            continue
-        args = [
-            browser,
-            "--app=" + url,
-            f"--window-size={w},{h}",
-            "--user-data-dir=" + str(profile),
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--no-proxy-server",
-        ]
-        try:
-            browser_process = subprocess.Popen(
-                args,
-                creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
-                close_fds=True,
-            )
-            pid = getattr(browser_process, "pid", None)
-            if isinstance(pid, int) and pid > 0:
-                _ui_browser_pids.add(pid)
+    with _desktop_lock:
+        if _desktop_job is None:
+            profile = tempfile.TemporaryDirectory(prefix="ui-", dir=CONFIG_PATH.parent, ignore_cleanup_errors=True)
+            try:
+                _desktop_job = win32_local.BrowserJob()
+            except OSError:
+                profile.cleanup()
+                raise
+            _desktop_profile = profile
+        for browser in browsers:
+            args = [
+                browser,
+                "--app=" + url,
+                f"--window-size={w},{h}",
+                "--user-data-dir=" + _desktop_profile.name,
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--no-proxy-server",
+                "--disable-background-mode",
+                "--disable-extensions",
+            ]
+            try:
+                _desktop_job.launch(args)
+            except OSError as exc:
+                last_error = exc
+            else:
                 invalidate_process_cache()
-            return browser
-        except OSError:
-            continue
-    import webbrowser
-    webbrowser.open(url)
-    return "default browser"
+                return browser
+    raise OSError(f"无法打开 DroidBridge 控制台：{last_error}")
+
+
+def _close_desktop_browser():
+    global _desktop_job, _desktop_profile
+    with _desktop_lock:
+        if _desktop_job is not None:
+            _desktop_job.close()
+            _desktop_job = None
+        if _desktop_profile is not None:
+            _desktop_profile.cleanup()
+            _desktop_profile = None
+        invalidate_process_cache()
 
 
 UI_WINDOW_TITLE = "DroidBridge · 本地分流网关"
-PROCESS_TERMINATE = 0x0001
 
 
-def _find_ui_windows(user32=None) -> list[tuple[int, int]]:
-    """Return [(hwnd, pid), ...] for visible/minimized DroidBridge --app windows."""
-    if os.name != "nt":
+def _find_ui_windows(user32=None, *, title=None) -> list[int]:
+    """Find visible or minimized windows belonging to the current browser job."""
+    desktop = _desktop_job
+    if os.name != "nt" or desktop is None:
         return []
     u32 = user32 or ctypes.WinDLL("user32", use_last_error=True)
     WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
@@ -3510,13 +3535,7 @@ def _find_ui_windows(user32=None) -> list[tuple[int, int]]:
     u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
     u32.GetWindowThreadProcessId.restype = wintypes.DWORD
 
-    invalidate_process_cache()
-    try:
-        process_map()
-    except Exception:
-        pass
-    ui_pids = _ui_browser_process_ids()
-    matched: list[tuple[int, int]] = []
+    matched: list[int] = []
 
     def _enum_cb(hwnd, _lparam):
         if not u32.IsWindowVisible(hwnd):
@@ -3527,22 +3546,17 @@ def _find_ui_windows(user32=None) -> list[tuple[int, int]]:
         if not cls_name.startswith("Chrome_WidgetWin_"):
             return True
 
-        pid_val = wintypes.DWORD(0)
-        u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_val))
-        pid = int(pid_val.value)
-
-        length = u32.GetWindowTextLengthW(hwnd)
-        title = ""
-        if length > 0:
+        if title is not None:
+            length = u32.GetWindowTextLengthW(hwnd)
             buf = ctypes.create_unicode_buffer(length + 1)
             u32.GetWindowTextW(hwnd, buf, length + 1)
-            title = buf.value
+            if buf.value != title:
+                return True
 
-        # Only match our isolated --app window:
-        # 1) Exact --app title (regular tabbed Chrome/Edge appends " - Google Chrome" / " - Microsoft Edge")
-        # 2) Any titled Chrome_WidgetWin_* owned by our dedicated --user-data-dir=droidbridge_profile process tree
-        if title == UI_WINDOW_TITLE or (pid in ui_pids and bool(title)):
-            matched.append((int(hwnd), pid))
+        pid = wintypes.DWORD()
+        u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if desktop.contains(pid.value):
+            matched.append(int(hwnd))
         return True
 
     cb = WNDENUMPROC(_enum_cb)
@@ -3550,28 +3564,9 @@ def _find_ui_windows(user32=None) -> list[tuple[int, int]]:
     return matched
 
 
-def _terminate_pid(pid: int) -> bool:
-    if os.name != "nt" or _kernel32 is None or pid <= 0:
-        return False
-    _kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    _kernel32.OpenProcess.restype = wintypes.HANDLE
-    _kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
-    _kernel32.TerminateProcess.restype = wintypes.BOOL
-    _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-    _kernel32.CloseHandle.restype = wintypes.BOOL
-    handle = _kernel32.OpenProcess(PROCESS_TERMINATE, False, pid)
-    if not handle:
-        return False
-    try:
-        return bool(_kernel32.TerminateProcess(handle, 0))
-    finally:
-        _kernel32.CloseHandle(handle)
-
-
 def close_ui_windows(wait_timeout: float = 1.0, user32=None) -> int:
     """Close DroidBridge's dedicated --app UI window(s) and remove their taskbar button."""
     if os.name != "nt":
-        _ui_browser_pids.clear()
         return 0
     u32 = user32 or ctypes.WinDLL("user32", use_last_error=True)
     u32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
@@ -3580,26 +3575,13 @@ def close_ui_windows(wait_timeout: float = 1.0, user32=None) -> int:
     u32.IsWindow.restype = wintypes.BOOL
 
     windows = _find_ui_windows(user32=u32)
-    tracked_pids = _ui_browser_process_ids()
-    for hwnd, _pid in windows:
+    for hwnd in windows:
         u32.PostMessageW(hwnd, TrayController.WM_CLOSE, 0, 0)
 
     if windows and wait_timeout > 0:
         deadline = time.time() + wait_timeout
-        while time.time() < deadline:
-            if not any(u32.IsWindow(hwnd) for hwnd, _pid in windows):
-                break
+        while time.time() < deadline and any(u32.IsWindow(hwnd) for hwnd in windows):
             time.sleep(0.05)
-
-        still_open_pids = {
-            pid for hwnd, pid in windows
-            if u32.IsWindow(hwnd) and pid in tracked_pids
-        }
-        for pid in still_open_pids:
-            _terminate_pid(pid)
-
-    _ui_browser_pids.clear()
-    invalidate_process_cache()
     return len(windows)
 
 
@@ -3607,15 +3589,10 @@ def focus_window_by_title(target_title: str, user32=None) -> bool:
     if os.name != "nt" or not target_title:
         return False
     u32 = user32 or ctypes.WinDLL("user32", use_last_error=True)
-    WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-    u32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
-    u32.EnumWindows.restype = wintypes.BOOL
-    u32.IsWindowVisible.argtypes = [wintypes.HWND]
-    u32.IsWindowVisible.restype = wintypes.BOOL
-    u32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
-    u32.GetWindowTextLengthW.restype = ctypes.c_int
-    u32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
-    u32.GetWindowTextW.restype = ctypes.c_int
+    windows = _find_ui_windows(u32, title=target_title)
+    if not windows:
+        return False
+    hwnd = windows[0]
     u32.IsIconic.argtypes = [wintypes.HWND]
     u32.IsIconic.restype = wintypes.BOOL
     u32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
@@ -3623,29 +3600,9 @@ def focus_window_by_title(target_title: str, user32=None) -> bool:
     u32.SetForegroundWindow.argtypes = [wintypes.HWND]
     u32.SetForegroundWindow.restype = wintypes.BOOL
 
-    found_hwnd = 0
-
-    def _cb(hwnd, _lp):
-        nonlocal found_hwnd
-        if not u32.IsWindowVisible(hwnd):
-            return True
-        ln = u32.GetWindowTextLengthW(hwnd)
-        if ln <= 0:
-            return True
-        buf = ctypes.create_unicode_buffer(ln + 1)
-        u32.GetWindowTextW(hwnd, buf, ln + 1)
-        if buf.value == target_title:
-            found_hwnd = int(hwnd)
-            return False
-        return True
-
-    cb = WNDENUMPROC(_cb)
-    u32.EnumWindows(cb, 0)
-    if not found_hwnd:
-        return False
-    if u32.IsIconic(found_hwnd):
-        u32.ShowWindow(found_hwnd, 9)
-    u32.SetForegroundWindow(found_hwnd)
+    if u32.IsIconic(hwnd):
+        u32.ShowWindow(hwnd, 9)
+    u32.SetForegroundWindow(hwnd)
     return True
 
 
@@ -3687,36 +3644,10 @@ def resize_window_by_title(
         return False
 
     u32 = user32 or ctypes.WinDLL("user32", use_last_error=True)
-    WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-    u32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
-    u32.EnumWindows.restype = wintypes.BOOL
-    u32.IsWindowVisible.argtypes = [wintypes.HWND]
-    u32.IsWindowVisible.restype = wintypes.BOOL
-    u32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
-    u32.GetWindowTextLengthW.restype = ctypes.c_int
-    u32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
-    u32.GetWindowTextW.restype = ctypes.c_int
-
-    found_hwnd = 0
-
-    def _cb(hwnd, _lp):
-        nonlocal found_hwnd
-        if not u32.IsWindowVisible(hwnd):
-            return True
-        ln = u32.GetWindowTextLengthW(hwnd)
-        if ln <= 0:
-            return True
-        buf = ctypes.create_unicode_buffer(ln + 1)
-        u32.GetWindowTextW(hwnd, buf, ln + 1)
-        if buf.value == target_title:
-            found_hwnd = int(hwnd)
-            return False
-        return True
-
-    cb = WNDENUMPROC(_cb)
-    u32.EnumWindows(cb, 0)
-    if not found_hwnd:
+    windows = _find_ui_windows(u32, title=target_title)
+    if not windows:
         return False
+    found_hwnd = windows[0]
 
     u32.IsIconic.argtypes = [wintypes.HWND]
     u32.IsIconic.restype = wintypes.BOOL
@@ -3820,29 +3751,6 @@ def _schedule_resize_window(target_title: str, width: int, height: int, timeout:
     threading.Thread(target=_worker, daemon=True).start()
 
 
-def focus_existing_window(user32=None) -> bool:
-    if focus_window_by_title(UI_WINDOW_TITLE, user32=user32):
-        return True
-    if os.name != "nt":
-        return False
-    u32 = user32 or ctypes.WinDLL("user32", use_last_error=True)
-    u32.IsIconic.argtypes = [wintypes.HWND]
-    u32.IsIconic.restype = wintypes.BOOL
-    u32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
-    u32.ShowWindow.restype = wintypes.BOOL
-    u32.SetForegroundWindow.argtypes = [wintypes.HWND]
-    u32.SetForegroundWindow.restype = wintypes.BOOL
-
-    windows = _find_ui_windows(user32=u32)
-    if not windows:
-        return False
-    hwnd, _pid = windows[0]
-    if u32.IsIconic(hwnd):
-        u32.ShowWindow(hwnd, 9)  # SW_RESTORE
-    u32.SetForegroundWindow(hwnd)
-    return True
-
-
 def _tray_tooltip_text(cfg=None) -> str:
     c = cfg or load_config()
     p = c.get("proxy", {})
@@ -3862,8 +3770,24 @@ def _update_tray_tooltip(cfg=None):
 
 
 def show_ui_window():
-    if not focus_existing_window() and _ui_url:
-        open_window(_ui_url)
+    global _main_window_pending_until
+    cancel_pending_quit()
+    try:
+        with _main_window_lock:
+            if not _ui_url:
+                return
+            if focus_window_by_title(UI_WINDOW_TITLE):
+                _main_window_pending_until = 0.0
+                return
+            if time.monotonic() < _main_window_pending_until:
+                return
+            open_window(_ui_url)
+            _main_window_pending_until = time.monotonic() + 8.0
+    except OSError as exc:
+        if _user32 is not None:
+            _user32.MessageBoxW(None, str(exc), "DroidBridge", 0x10)
+        else:
+            print(f"DroidBridge: {exc}", file=sys.stderr)
 
 
 def _toggle_tray_proxy():
@@ -4270,47 +4194,14 @@ def stop_tray():
         tray.stop()
 
 
-def try_reuse_existing() -> bool:
-    if not RUNTIME_PATH.is_file():
-        return False
-    try:
-        data = json.loads(RUNTIME_PATH.read_text(encoding="utf-8"))
-        url = str(data.get("url") or "")
-        token = str(data.get("token") or "")
-        parsed = urlparse(url)
-        if parsed.scheme != "http" or parsed.hostname != "127.0.0.1" or not parsed.port:
-            return False
-        if not (1 <= parsed.port <= 65535):
-            return False
+class ControlServer(ThreadingHTTPServer):
+    def __init__(self, instance):
+        self.instance = instance
+        super().__init__(("127.0.0.1", 0), Handler)
 
-        ping_url = f"http://127.0.0.1:{parsed.port}/api/ping"
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(ping_url, timeout=0.5) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
-        if payload.get("ok") is True and payload.get("app") == "DroidBridge":
-            if "--no-browser" not in sys.argv:
-                shown = False
-                if token:
-                    try:
-                        req = urllib.request.Request(
-                            f"http://127.0.0.1:{parsed.port}/api/ui/show",
-                            data=b"{}",
-                            method="POST",
-                            headers={
-                                "Content-Type": "application/json",
-                                "X-DroidBridge-Token": token,
-                            },
-                        )
-                        with opener.open(req, timeout=1.0) as show_resp:
-                            shown = show_resp.status == 200
-                    except Exception:
-                        shown = False
-                if not shown and not focus_existing_window():
-                    open_window(url)
-            return True
-    except Exception:
-        return False
-    return False
+    def service_actions(self):
+        if self.instance is not None and self.instance.window_requested():
+            threading.Thread(target=show_ui_window, daemon=True).start()
 
 
 def idle_watchdog(timeout=180):
@@ -4336,32 +4227,49 @@ def idle_watchdog(timeout=180):
 
 
 def main():
-    global _server, _ui_url
-    if try_reuse_existing():
-        return
+    instance = win32_local.InstanceSignal(CONFIG_PATH.parent) if os.name == "nt" else None
+    try:
+        if instance is not None and not instance.owner:
+            if "--no-browser" not in sys.argv:
+                instance.request_window()
+            return
+        _run_instance(instance)
+    finally:
+        if instance is not None:
+            instance.close()
 
-    cfg = load_config()
-    start_proxy_server(cfg)
-    _server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+
+def _run_instance(instance):
+    global _server, _ui_url, _main_window_pending_until
+    cfg = initialize_config_storage()
+    _server = ControlServer(instance)
     _server.daemon_threads = True
     url = "http://127.0.0.1:%d/" % _server.server_address[1]
     _ui_url = url
-    RUNTIME_PATH.write_text(
-        json.dumps({"url": url, "pid": os.getpid(), "token": API_TOKEN}),
-        encoding="utf-8",
-    )
-    print("DroidBridge:", url, flush=True)
-    if os.name == "nt" and "--no-tray" not in sys.argv:
-        start_tray(cfg)
-    if "--no-browser" not in sys.argv:
-        threading.Timer(0.4, lambda: open_window(url)).start()
-    threading.Thread(target=idle_watchdog, daemon=True).start()
+    window_timer = None
     try:
+        start_proxy_server(cfg)
+        _write_atomic(RUNTIME_PATH, json.dumps({"url": url, "pid": os.getpid()}).encode("utf-8"))
+        print("DroidBridge:", url, flush=True)
+        if os.name == "nt" and "--no-tray" not in sys.argv:
+            start_tray(cfg)
+        if "--no-browser" not in sys.argv:
+            window_timer = threading.Timer(0.4, show_ui_window)
+            window_timer.daemon = True
+            window_timer.start()
+        threading.Thread(target=idle_watchdog, daemon=True).start()
         _server.serve_forever(poll_interval=0.3)
     finally:
+        with _main_window_lock:
+            _ui_url = ""
+            _main_window_pending_until = 0.0
+        if window_timer is not None:
+            window_timer.cancel()
         _phone_mirror.shutdown()
         stop_tray()
+        _close_desktop_browser()
         _server.server_close()
+        _server = None
         stop_proxy_server()
         try:
             if RUNTIME_PATH.is_file():
@@ -4375,7 +4283,7 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except Exception:
+    except Exception as exc:
         # pythonw.exe has no console: make startup failures visible on disk.
         import traceback
         try:
@@ -4385,4 +4293,6 @@ if __name__ == "__main__":
             )
         except Exception:
             pass
+        if _user32 is not None and Path(sys.executable).stem.lower() == "pythonw" and "--no-browser" not in sys.argv:
+            _user32.MessageBoxW(None, f"DroidBridge 启动失败\n\n{exc}", "DroidBridge", 0x10)
         raise

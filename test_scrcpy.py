@@ -719,8 +719,12 @@ class DroidBridgePhoneEndpointTests(unittest.TestCase):
     def setUp(self):
         import droidbridge
         from http.server import ThreadingHTTPServer
+        from unittest.mock import patch
 
         self.db = droidbridge
+        desktop_client = patch.object(droidbridge.Handler, "_is_desktop_client", return_value=True)
+        desktop_client.start()
+        self.addCleanup(desktop_client.stop)
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), droidbridge.Handler)
         self.server.daemon_threads = True
         self.port = self.server.server_address[1]
@@ -786,11 +790,12 @@ class DroidBridgePhoneEndpointTests(unittest.TestCase):
         # WebSocket with bad token must be rejected with 403
         key = base64.b64encode(os.urandom(16)).decode("ascii")
         bad_req = (
-            f"GET /api/phone/ws?token=wrong HTTP/1.1\r\n"
+            f"GET /api/phone/ws HTTP/1.1\r\n"
             f"Host: 127.0.0.1:{self.port}\r\n"
             f"Origin: http://127.0.0.1:{self.port}\r\n"
             f"Connection: close\r\n"
             f"Upgrade: websocket\r\n"
+            f"Sec-WebSocket-Protocol: droidbridge, auth.wrong\r\n"
             f"Sec-WebSocket-Key: {key}\r\n"
             f"Sec-WebSocket-Version: 13\r\n\r\n"
         ).encode("ascii")
@@ -800,11 +805,12 @@ class DroidBridgePhoneEndpointTests(unittest.TestCase):
 
         # WebSocket with bad origin must be rejected with 403
         bad_origin_req = (
-            f"GET /api/phone/ws?token={self.db.API_TOKEN} HTTP/1.1\r\n"
+            f"GET /api/phone/ws HTTP/1.1\r\n"
             f"Host: 127.0.0.1:{self.port}\r\n"
             f"Origin: https://evil.example\r\n"
             f"Connection: close\r\n"
             f"Upgrade: websocket\r\n"
+            f"Sec-WebSocket-Protocol: droidbridge, auth.{self.db.API_TOKEN}\r\n"
             f"Sec-WebSocket-Key: {key}\r\n"
             f"Sec-WebSocket-Version: 13\r\n\r\n"
         ).encode("ascii")
@@ -814,11 +820,12 @@ class DroidBridgePhoneEndpointTests(unittest.TestCase):
 
         # Valid WebSocket handshake returns 101 + Sec-WebSocket-Accept + initial status JSON frame
         good_req = (
-            f"GET /api/phone/ws?token={self.db.API_TOKEN} HTTP/1.1\r\n"
+            f"GET /api/phone/ws HTTP/1.1\r\n"
             f"Host: 127.0.0.1:{self.port}\r\n"
             f"Origin: http://127.0.0.1:{self.port}\r\n"
             f"Upgrade: websocket\r\n"
             f"Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Protocol: droidbridge, auth.{self.db.API_TOKEN}\r\n"
             f"Sec-WebSocket-Key: {key}\r\n"
             f"Sec-WebSocket-Version: 13\r\n\r\n"
         ).encode("ascii")
@@ -829,6 +836,8 @@ class DroidBridgePhoneEndpointTests(unittest.TestCase):
             self.assertTrue(header_part.startswith(b"HTTP/1.1 101"))
             expected_accept = scrcpy_bridge.ws_accept_key(key).encode("ascii")
             self.assertIn(b"Sec-WebSocket-Accept: " + expected_accept, header_part)
+            self.assertIn(b"Sec-WebSocket-Protocol: droidbridge", header_part)
+            self.assertNotIn(self.db.API_TOKEN.encode("ascii"), header_part)
 
             # Parse first server text frame (may already sit in leftover buffer)
             if leftover:
@@ -918,10 +927,6 @@ class DroidBridgePhoneEndpointTests(unittest.TestCase):
                 self.rect = rect
                 self.shown = []
                 self.pos_calls = []
-                self.EnumWindows = _FakeFn(self._enum_windows)
-                self.IsWindowVisible = _FakeFn(lambda h: h == 42)
-                self.GetWindowTextLengthW = _FakeFn(lambda h: len("Qoder CN · DroidBridge 手机应用"))
-                self.GetWindowTextW = _FakeFn(self._get_text)
                 self.IsIconic = _FakeFn(lambda h: False)
                 self.IsZoomed = _FakeFn(lambda h: self.zoomed)
                 self.ShowWindow = _FakeFn(lambda h, cmd: self.shown.append((h, cmd)) or True)
@@ -930,15 +935,6 @@ class DroidBridgePhoneEndpointTests(unittest.TestCase):
                 self.GetMonitorInfoW = _FakeFn(self._get_mon)
                 self.GetWindowRect = _FakeFn(self._get_rect)
                 self.SetWindowPos = _FakeFn(self._set_pos)
-
-            def _enum_windows(self, cb, lp):
-                cb(42, lp)
-                return True
-
-            def _get_text(self, _h, buf, _n):
-                text = "Qoder CN · DroidBridge 手机应用"
-                buf.value = text
-                return len(text)
 
             def _get_mon(self, _hm, ptr):
                 mi = ptr._obj
@@ -954,6 +950,11 @@ class DroidBridgePhoneEndpointTests(unittest.TestCase):
                 self.pos_calls.append((h, x, y, w, hgt, flags))
                 return True
 
+        from unittest.mock import patch
+
+        windows = patch.object(self.db, "_find_ui_windows", return_value=[42])
+        windows.start()
+        self.addCleanup(windows.stop)
         fake = _FakeUser32()
         ok = self.db.resize_window_by_title("Qoder CN · DroidBridge 手机应用", 990, 691, user32=fake)
         self.assertTrue(ok)

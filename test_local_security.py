@@ -1,10 +1,118 @@
+import http.client
 import json
+import os
 import tempfile
+import threading
 import unittest
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
 import droidbridge
+import win32_local
+
+
+class DesktopApiTests(unittest.TestCase):
+    def setUp(self):
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), droidbridge.Handler)
+        worker = threading.Thread(target=self.server.serve_forever, args=(0.02,), daemon=True)
+        worker.start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+
+    def get(self, path, headers=None):
+        conn = http.client.HTTPConnection(*self.server.server_address, timeout=3)
+        try:
+            conn.request("GET", path, headers=headers or {})
+            response = conn.getresponse()
+            return response.status, response.read()
+        finally:
+            conn.close()
+
+    def test_control_page_requires_a_desktop_browser(self):
+        for path in ("/", "/index.html", "/?phone_window=main"):
+            with self.subTest(path=path):
+                status, body = self.get(path)
+                self.assertEqual(status, 403)
+                self.assertNotIn(droidbridge.API_TOKEN.encode(), body)
+
+    def test_management_token_by_itself_is_insufficient(self):
+        status, _ = self.get("/api/connections", {"X-DroidBridge-Token": droidbridge.API_TOKEN})
+        self.assertEqual(status, 403)
+
+    def test_query_parameters_cannot_authorize_management_requests(self):
+        with (
+            patch.object(droidbridge, "API_TOKEN", "isolated-test-token"),
+            patch.object(droidbridge.Handler, "_is_desktop_client", return_value=True),
+        ):
+            status, _ = self.get("/api/connections?token=isolated-test-token")
+            self.assertEqual(status, 403)
+
+    @unittest.skipUnless(os.name == "nt", "desktop browser isolation uses a Windows Job Object")
+    def test_chromium_can_open_the_control_page_and_phone_websocket(self):
+        if not any(Path(browser).is_file() for browser in droidbridge.BROWSERS):
+            self.skipTest("Chrome or Edge is required")
+        main_ready = threading.Event()
+        phone_ready = threading.Event()
+
+        def record_request(handler, code="-", size="-"):
+            if code == 200:
+                if handler.path == "/api/connections?view=main":
+                    main_ready.set()
+                if handler.path == "/api/connections?view=phone":
+                    phone_ready.set()
+
+        launch_browser = win32_local.BrowserJob.launch
+
+        def launch_headless(job, args):
+            return launch_browser(job, [*args, "--headless"])
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            index = root / "index.html"
+            index.write_text('''<!doctype html><script>
+const token = '__DROIDBRIDGE_TOKEN__';
+const opts = {headers: {'X-DroidBridge-Token': token}};
+if (!location.search) {
+  fetch('/api/connections?view=main', opts).then((r) => {
+    if (r.ok) location.replace('/?phone_window=main');
+  });
+} else {
+  const ws = new WebSocket(`ws://${location.host}/api/phone/ws`, ['droidbridge', `auth.${token}`]);
+  ws.onopen = () => { fetch('/api/connections?view=phone', opts); ws.close(); };
+}
+</script>''', encoding="utf-8")
+            with (
+                patch.object(droidbridge, "HTML_PATH", index),
+                patch.object(droidbridge, "CONFIG_PATH", root / "config.json"),
+                patch.object(droidbridge, "API_TOKEN", "isolated-test-token"),
+                patch.object(droidbridge.Handler, "log_request", record_request),
+                patch.object(win32_local.BrowserJob, "launch", launch_headless),
+            ):
+                try:
+                    droidbridge.open_window(f"http://127.0.0.1:{self.server.server_port}/")
+                    self.assertTrue(main_ready.wait(12), "Chromium must be able to use the protected API")
+                    self.assertTrue(phone_ready.wait(8), "The phone window must complete an authenticated upgrade")
+                finally:
+                    droidbridge._close_desktop_browser()
+
+
+@unittest.skipUnless(os.name == "nt", "reopening uses a Windows event")
+class ActivationTests(unittest.TestCase):
+    def test_second_instance_requests_a_window_without_any_credential(self):
+        with tempfile.TemporaryDirectory() as directory:
+            first = win32_local.InstanceSignal(Path(directory))
+            second = win32_local.InstanceSignal(Path(directory))
+            try:
+                self.assertTrue(first.owner)
+                self.assertFalse(second.owner)
+                self.assertFalse(first.window_requested())
+                second.request_window()
+                self.assertTrue(first.window_requested())
+                self.assertFalse(first.window_requested())
+            finally:
+                second.close()
+                first.close()
 
 
 class LocalConfigTests(unittest.TestCase):

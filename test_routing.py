@@ -615,11 +615,12 @@ class SingleRouteInjectionTests(unittest.TestCase):
                 return 1
 
         u32 = FakeUser32()
-        with (
-            patch.object(droidbridge, "_ui_browser_pids", {4010}),
-            patch.object(droidbridge, "process_map", return_value={}),
-            patch.object(droidbridge, "_ui_browser_process_ids", return_value={4010}),
-        ):
+        desktop = type("FakeBrowserJob", (), {"contains": lambda self, pid: pid in {4001, 4010}})()
+        with patch.object(droidbridge, "_desktop_job", desktop):
+            self.assertEqual(droidbridge._find_ui_windows(u32, title=droidbridge.UI_WINDOW_TITLE), [101])
+            fake_windows[101] = (False, *fake_windows[101][1:])
+            self.assertFalse(droidbridge.focus_window_by_title(droidbridge.UI_WINDOW_TITLE, user32=u32))
+            fake_windows[101] = (True, *fake_windows[101][1:])
             count = droidbridge.close_ui_windows(wait_timeout=0.1, user32=u32)
 
         self.assertEqual(count, 2)
