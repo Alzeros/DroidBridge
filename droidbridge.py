@@ -37,6 +37,7 @@ import time
 import urllib.error
 import urllib.request
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from ctypes import wintypes
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -692,7 +693,20 @@ def probe_proxy(host, port, timeout=0.35):
 
 
 EXIT_IP_URL = "https://api.ip.sb/geoip"
+IPPURE_EXIT_IP_URL = "https://my.ippure.com/v1/info"
 EXIT_IP_FALLBACK_URL = "https://api.ip.sb/ip"
+_EMPTY_EXIT_IP_DETAILS = {
+    "country_code": "",
+    "country": "",
+    "region": "",
+    "city": "",
+    "location": "",
+    "isp": "",
+    "asn": None,
+    "timezone": "",
+    "fraud_score": None,
+    "is_residential": None,
+}
 
 
 def _format_exit_location(country: str, region: str, city: str) -> str:
@@ -717,12 +731,12 @@ def _parse_exit_ip_response(raw: str) -> dict:
             raise ValueError("unexpected json")
         ip_raw = str(data.get("ip") or "").strip()
         parsed_ip = ipaddress.ip_address(ip_raw)
-        country_code = str(data.get("country_code") or "").strip().upper()
+        country_code = str(data.get("country_code") or data.get("countryCode") or "").strip().upper()
         country = str(data.get("country") or "").strip()
         region = str(data.get("region") or "").strip()
         city = str(data.get("city") or "").strip()
         isp = ""
-        for key in ("isp", "asn_organization", "organization"):
+        for key in ("isp", "asn_organization", "organization", "asOrganization"):
             val = str(data.get(key) or "").strip()
             if val:
                 isp = val
@@ -734,6 +748,12 @@ def _parse_exit_ip_response(raw: str) -> dict:
         elif isinstance(asn_val, str) and asn_val.strip().isdigit():
             asn = int(asn_val.strip())
         timezone = str(data.get("timezone") or "").strip()
+        fraud_score = data.get("fraudScore")
+        if type(fraud_score) not in (int, float) or (
+            isinstance(fraud_score, float) and not math.isfinite(fraud_score)
+        ):
+            fraud_score = None
+        residential = data.get("isResidential")
         return {
             "ip": str(parsed_ip),
             "country_code": country_code,
@@ -744,19 +764,41 @@ def _parse_exit_ip_response(raw: str) -> dict:
             "isp": isp,
             "asn": asn,
             "timezone": timezone,
+            "fraud_score": fraud_score,
+            "is_residential": residential if isinstance(residential, bool) else None,
         }
     parsed_ip = ipaddress.ip_address(text)
-    return {
-        "ip": str(parsed_ip),
-        "country_code": "",
-        "country": "",
-        "region": "",
-        "city": "",
-        "location": "",
-        "isp": "",
-        "asn": None,
-        "timezone": "",
-    }
+    return {"ip": str(parsed_ip), **_EMPTY_EXIT_IP_DETAILS}
+
+
+def _request_exit_ip(url: str, via: str, timeout: float) -> tuple[dict | None, str]:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": via, "https": via}))
+    request = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "curl/8.7.1",
+            "Accept": "application/json, text/plain;q=0.9",
+            "Cache-Control": "no-cache",
+        },
+    )
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            raw = response.read(8192).decode("utf-8", errors="replace")
+        return _parse_exit_ip_response(raw), ""
+    except ValueError:
+        return None, "出口 IP 接口返回内容异常"
+    except urllib.error.HTTPError as exc:
+        status = exc.code
+        exc.close()
+        return None, "查询失败（HTTP %s）" % status
+    except TimeoutError:
+        return None, "查询出口 IP 超时"
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, TimeoutError):
+            return None, "查询出口 IP 超时"
+        return None, "查询出口 IP 失败：%s" % exc.reason
+    except (OSError, http.client.HTTPException) as exc:
+        return None, "查询出口 IP 失败：%s" % exc
 
 
 def query_exit_ip(cfg, url: str = EXIT_IP_URL, timeout: float = 6.0) -> dict:
@@ -765,91 +807,67 @@ def query_exit_ip(cfg, url: str = EXIT_IP_URL, timeout: float = 6.0) -> dict:
     upstream_target = route_table.upstream if not route_table.error else (p["host"], p["port"])
     via = "http://%s:%s" % upstream_target
     checked_at = time.strftime("%H:%M:%S")
-    empty_geo = {
-        "country_code": "",
-        "country": "",
-        "region": "",
-        "city": "",
-        "location": "",
-        "isp": "",
-        "asn": None,
-        "timezone": "",
-    }
 
     upstream_online, _ = probe_proxy(*upstream_target)
     if not upstream_online:
         return {
             "ok": False,
             "ip": "",
-            **empty_geo,
+            **_EMPTY_EXIT_IP_DETAILS,
             "error": "手机上游离线，无法查询出口 IP",
             "source": url,
+            "tag_source": "",
             "via": via,
             "latency_ms": 0,
             "checked_at": checked_at,
         }
 
-    opener = urllib.request.build_opener(
-        urllib.request.ProxyHandler({"http": via, "https": via})
-    )
-    candidates = [url]
-    if url == EXIT_IP_URL and EXIT_IP_FALLBACK_URL not in candidates:
-        candidates.append(EXIT_IP_FALLBACK_URL)
+    started = time.monotonic()
+    source = url
+    error = ""
+    ippure = None
+    if url == EXIT_IP_URL:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            geo_lookup = pool.submit(_request_exit_ip, EXIT_IP_URL, via, timeout)
+            ippure_lookup = pool.submit(_request_exit_ip, IPPURE_EXIT_IP_URL, via, timeout)
+            geo, _ = geo_lookup.result()
+            ippure, _ = ippure_lookup.result()
 
-    started = time.time()
-    last_err = "查询出口 IP 失败"
-    for idx, target_url in enumerate(candidates):
-        req = urllib.request.Request(
-            target_url,
-            headers={
-                "User-Agent": "curl/8.7.1",
-                "Accept": "application/json, text/plain;q=0.9",
-                "Cache-Control": "no-cache",
-            },
-        )
-        try:
-            with opener.open(req, timeout=timeout) as resp:
-                raw = resp.read(8192).decode("utf-8", errors="replace").strip()
-            latency_ms = round((time.time() - started) * 1000)
-            info = _parse_exit_ip_response(raw)
-            return {
-                "ok": True,
-                **info,
-                "error": "",
-                "source": target_url,
-                "via": via,
-                "latency_ms": latency_ms,
-                "checked_at": time.strftime("%H:%M:%S"),
-            }
-        except ValueError:
-            last_err = "出口 IP 接口返回内容异常"
-            if idx + 1 < len(candidates):
-                continue
-        except urllib.error.HTTPError as exc:
-            last_err = "查询失败（HTTP %s）" % exc.code
-            if idx + 1 < len(candidates):
-                continue
-        except (TimeoutError, socket.timeout):
-            last_err = "查询出口 IP 超时"
-            break
-        except urllib.error.URLError as exc:
-            reason = getattr(exc, "reason", exc)
-            if isinstance(reason, (TimeoutError, socket.timeout)):
-                last_err = "查询出口 IP 超时"
-            else:
-                last_err = "查询出口 IP 失败：%s" % reason
-            break
-        except OSError as exc:
-            last_err = "查询出口 IP 失败：%s" % exc
-            break
+        if geo is not None and ippure is not None and geo["ip"] != ippure["ip"]:
+            ippure = None
+        info = geo
+        if geo is None:
+            info, source = ippure, IPPURE_EXIT_IP_URL
+        elif ippure is not None and not (geo["location"] and geo["isp"]):
+            fields = ("location", "isp", "asn")
+            geo_count = sum(bool(geo[key]) for key in fields)
+            ippure_count = sum(bool(ippure[key]) for key in fields)
+            if (ippure["location"] and ippure["isp"]) or ippure_count > geo_count:
+                info, source = ippure, IPPURE_EXIT_IP_URL
+        if info is None:
+            source = EXIT_IP_FALLBACK_URL
+            info, error = _request_exit_ip(source, via, timeout)
+    else:
+        info, error = _request_exit_ip(url, via, timeout)
+        if url == IPPURE_EXIT_IP_URL:
+            ippure = info
+
+    tag_source = ""
+    if info is not None and ippure is not None:
+        tags = {key: ippure[key] for key in ("fraud_score", "is_residential")}
+        if any(value is not None for value in tags.values()):
+            info = {**info, **tags}
+            tag_source = IPPURE_EXIT_IP_URL
+
+    details = info if info is not None else {"ip": "", **_EMPTY_EXIT_IP_DETAILS}
     return {
-        "ok": False,
-        "ip": "",
-        **empty_geo,
-        "error": last_err,
-        "source": url,
+        "ok": info is not None,
+        **details,
+        "error": error,
+        "source": source if info is not None else url,
+        "tag_source": tag_source,
         "via": via,
-        "latency_ms": round((time.time() - started) * 1000),
+        "latency_ms": round((time.monotonic() - started) * 1000),
         "checked_at": time.strftime("%H:%M:%S"),
     }
 

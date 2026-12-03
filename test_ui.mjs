@@ -592,8 +592,11 @@ async function startServer() {
         isp: first ? 'HYW' : 'Cloudflare',
         asn: first ? 11421 : 13335,
         timezone: first ? 'Asia/Tokyo' : 'Asia/Singapore',
+        fraud_score: first ? 7 : 0,
+        is_residential: first,
         error: '',
-        source: 'https://api.ip.sb/geoip',
+        source: first ? 'https://api.ip.sb/geoip' : 'https://my.ippure.com/v1/info',
+        tag_source: 'https://my.ippure.com/v1/info',
         via: 'http://127.0.0.1:5038',
         latency_ms: first ? 185 : 142,
         checked_at: first ? '14:02:15' : '14:02:29',
@@ -1113,7 +1116,7 @@ test('DroidBridge dashboard live chain, search, routing feed and undo', { timeou
     assert.equal(await browser.evaluate("document.querySelector('#viewApps').hidden"), false);
   });
 
-  await t.test('loads exit IP, location, ISP/ASN from api.ip.sb and syncs both rail and sidebar dock on refresh', async () => {
+  await t.test('renders exit IP details and the current query source on refresh', async () => {
     await browser.waitFor("document.querySelector('#exitIpVal')?.textContent === '203.0.113.42'");
     const initial = await browser.evaluate(`(() => ({
       val: document.querySelector('#exitIpVal').textContent,
@@ -1124,6 +1127,7 @@ test('DroidBridge dashboard live chain, search, routing feed and undo', { timeou
       loc: document.querySelector('#exitIpLoc').textContent,
       isp: document.querySelector('#exitIpIsp').textContent,
       meta: document.querySelector('#exitIpMeta').textContent,
+      tags: [...document.querySelectorAll('#exitIpTags .badge')].filter(el => el.getClientRects().length).map(el => el.textContent),
     }))()`);
     assert.equal(initial.val, '203.0.113.42');
     assert.equal(initial.dockVal, '203.0.113.42');
@@ -1132,7 +1136,9 @@ test('DroidBridge dashboard live chain, search, routing feed and undo', { timeou
     assert.equal(initial.ccHidden, false);
     assert.equal(initial.loc, 'Japan, Tokyo');
     assert.equal(initial.isp, 'HYW · AS11421');
+    assert.deepEqual(initial.tags, ['风险分 7', '住宅 IP']);
     assert.match(initial.meta, /api\.ip\.sb/);
+    assert.match(initial.meta, /my\.ippure\.com/);
     assert.match(initial.meta, /14:02:15/);
 
     await browser.evaluate("document.querySelector('#btnRefreshExitIp').click()");
@@ -1143,13 +1149,18 @@ test('DroidBridge dashboard live chain, search, routing feed and undo', { timeou
       cc: document.querySelector('#exitIpCountryCode').textContent,
       loc: document.querySelector('#exitIpLoc').textContent,
       isp: document.querySelector('#exitIpIsp').textContent,
+      ispLabel: document.querySelector('#exitIpIspRow span').textContent,
       meta: document.querySelector('#exitIpMeta').textContent,
+      tags: [...document.querySelectorAll('#exitIpTags .badge')].filter(el => el.getClientRects().length).map(el => el.textContent),
     }))()`);
     assert.equal(refreshed.val, '198.51.100.77');
     assert.equal(refreshed.dockVal, '198.51.100.77');
     assert.equal(refreshed.cc, 'SG');
     assert.equal(refreshed.loc, 'Singapore');
     assert.equal(refreshed.isp, 'Cloudflare · AS13335');
+    assert.equal(refreshed.ispLabel, 'ASN 组织');
+    assert.deepEqual(refreshed.tags, ['风险分 0', '非住宅 IP']);
+    assert.match(refreshed.meta, /my\.ippure\.com/);
     assert.match(refreshed.meta, /14:02:29/);
     assert.equal(requests.filter((r) => r.path === '/api/exit-ip').length, 2);
   });

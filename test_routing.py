@@ -638,14 +638,18 @@ class SingleRouteInjectionTests(unittest.TestCase):
         captured = {}
 
         class FakeOpener:
-            def __init__(self, responses):
-                self._responses = list(responses)
+            def __init__(self, responses, rendezvous):
+                self._responses = responses
+                self._rendezvous = rendezvous
 
             def open(self, req, timeout=None):
                 captured.setdefault("urls", []).append(req.full_url)
-                captured["ua"] = req.get_header("User-agent")
-                captured["timeout"] = timeout
-                nxt = self._responses.pop(0)
+                if self._rendezvous is not None:
+                    try:
+                        self._rendezvous.wait(timeout=2)
+                    except threading.BrokenBarrierError:
+                        pass
+                nxt = self._responses[req.full_url]
                 if isinstance(nxt, Exception):
                     raise nxt
                 return FakeResp(nxt)
@@ -655,14 +659,14 @@ class SingleRouteInjectionTests(unittest.TestCase):
         self.assertFalse(offline["ok"])
         self.assertIn("离线", offline["error"])
 
-        seen_proxies = {}
+        seen_proxies = []
         real_proxy_handler = droidbridge.urllib.request.ProxyHandler
 
         def fake_proxy_handler(proxies):
-            seen_proxies.update(proxies)
+            seen_proxies.append(proxies)
             return real_proxy_handler(proxies)
 
-        geo_payload = json.dumps({
+        primary_payload = {
             "ip": "87.86.22.214",
             "country_code": "JP",
             "country": "Japan",
@@ -671,55 +675,112 @@ class SingleRouteInjectionTests(unittest.TestCase):
             "isp": "HYW",
             "asn": 11421,
             "timezone": "Asia/Tokyo",
-        }).encode("utf-8")
-        with (
-            patch.object(droidbridge, "probe_proxy", return_value=(True, 2)),
-            patch.object(droidbridge.urllib.request, "ProxyHandler", side_effect=fake_proxy_handler),
-            patch.object(droidbridge.urllib.request, "build_opener", return_value=FakeOpener([geo_payload])),
-        ):
-            ok_geo = droidbridge.query_exit_ip(cfg)
-        self.assertTrue(ok_geo["ok"])
-        self.assertEqual(ok_geo["ip"], "87.86.22.214")
-        self.assertEqual(ok_geo["country_code"], "JP")
-        self.assertEqual(ok_geo["location"], "Japan, Tokyo")
-        self.assertEqual(ok_geo["isp"], "HYW")
-        self.assertEqual(ok_geo["asn"], 11421)
-        self.assertEqual(captured["urls"][-1], "https://api.ip.sb/geoip")
-        self.assertEqual(seen_proxies["https"], "http://127.0.0.1:5038")
+        }
+        geo_payload = json.dumps(primary_payload).encode("utf-8")
 
-        # Fallback to /ip plain-text IPv6 when /geoip returns non-JSON error page
-        with (
-            patch.object(droidbridge, "probe_proxy", return_value=(True, 2)),
-            patch.object(droidbridge.urllib.request, "build_opener", return_value=FakeOpener([b"<html>502</html>", b"2001:db8::1\n"])),
-        ):
-            ok_fallback = droidbridge.query_exit_ip(cfg)
+        secondary_payload = {
+            "ip": "87.86.22.214",
+            "countryCode": "JP",
+            "country": "Japan",
+            "region": "Tokyo",
+            "city": "Tokyo",
+            "asOrganization": "Private Customer",
+            "asn": 11421,
+            "timezone": "Asia/Tokyo",
+            "fraudScore": 0,
+            "isResidential": False,
+        }
+        ippure_payload = json.dumps(secondary_payload).encode("utf-8")
+
+        primary_url = "https://api.ip.sb/geoip"
+        ippure_url = "https://my.ippure.com/v1/info"
+        plain_ip_url = "https://api.ip.sb/ip"
+
+        def query(primary, secondary, plain=None, rendezvous=None):
+            captured["urls"] = []
+            seen_proxies.clear()
+            responses = {primary_url: primary, ippure_url: secondary, plain_ip_url: plain}
+            with (
+                patch.object(droidbridge, "probe_proxy", return_value=(True, 2)),
+                patch.object(droidbridge.urllib.request, "ProxyHandler", side_effect=fake_proxy_handler),
+                patch.object(droidbridge.urllib.request, "build_opener", return_value=FakeOpener(responses, rendezvous)),
+            ):
+                return droidbridge.query_exit_ip(cfg)
+
+        both_started = threading.Barrier(2)
+        merged = query(geo_payload, ippure_payload, rendezvous=both_started)
+        self.assertFalse(both_started.broken, "Both detail lookups must run concurrently")
+        self.assertCountEqual(captured["urls"], [primary_url, ippure_url])
+        self.assertEqual(seen_proxies, [{"http": "http://127.0.0.1:5038", "https": "http://127.0.0.1:5038"}] * 2)
+        self.assertTrue(merged["ok"])
+        self.assertEqual(merged["ip"], "87.86.22.214")
+        self.assertEqual(merged["country_code"], "JP")
+        self.assertEqual(merged["location"], "Japan, Tokyo")
+        self.assertEqual(merged["isp"], "HYW")
+        self.assertEqual(merged["asn"], 11421)
+        self.assertEqual(merged["source"], primary_url)
+        self.assertEqual(merged["tag_source"], ippure_url)
+        self.assertEqual(merged["fraud_score"], 0)
+        self.assertIs(merged["is_residential"], False)
+
+        other_ip = json.dumps({**secondary_payload, "ip": "198.51.100.77"}).encode("utf-8")
+        for case, secondary in {"different IP": other_ip, "read error": http.client.IncompleteRead(b"")}.items():
+            with self.subTest(case=case):
+                primary_only = query(geo_payload, secondary)
+                self.assertEqual(primary_only["source"], primary_url)
+                self.assertEqual(primary_only["ip"], "87.86.22.214")
+                self.assertIsNone(primary_only["fraud_score"])
+                self.assertIsNone(primary_only["is_residential"])
+
+        primary_failures = {
+            "HTTP error": urllib.error.HTTPError(primary_url, 403, "Forbidden", None, None),
+            "timeout": TimeoutError("timed out"),
+            "missing details": b'{"ip":"87.86.22.214","country":"Japan","asn":11421}',
+        }
+        for case, primary_response in primary_failures.items():
+            with self.subTest(case=case):
+                ok_ippure = query(primary_response, ippure_payload)
+                self.assertTrue(ok_ippure["ok"])
+                self.assertEqual(ok_ippure["source"], ippure_url)
+                self.assertEqual(ok_ippure["country_code"], "JP")
+                self.assertEqual(ok_ippure["location"], "Japan, Tokyo")
+                self.assertEqual(ok_ippure["isp"], "Private Customer")
+                self.assertEqual(ok_ippure["asn"], 11421)
+                self.assertEqual(ok_ippure["fraud_score"], 0)
+                self.assertIs(ok_ippure["is_residential"], False)
+                self.assertCountEqual(captured["urls"], [primary_url, ippure_url])
+
+        partial = query(b'{"ip":"87.86.22.214","country":"Japan"}', b"<html>error</html>")
+        self.assertTrue(partial["ok"])
+        self.assertEqual(partial["source"], primary_url)
+        self.assertEqual(partial["location"], "Japan")
+        self.assertCountEqual(captured["urls"], [primary_url, ippure_url])
+
+        # Fallback to /ip plain-text IPv6 when both detailed endpoints fail.
+        ok_fallback = query(b"<html>502</html>", b"not-json", b"2001:db8::1\n")
         self.assertTrue(ok_fallback["ok"])
         self.assertEqual(ok_fallback["ip"], "2001:db8::1")
-        self.assertEqual(ok_fallback["source"], "https://api.ip.sb/ip")
+        self.assertEqual(ok_fallback["source"], plain_ip_url)
         self.assertEqual(ok_fallback["location"], "")
+        self.assertIsNone(ok_fallback["fraud_score"])
+        self.assertIsNone(ok_fallback["is_residential"])
+        self.assertCountEqual(captured["urls"][:-1], [primary_url, ippure_url])
+        self.assertEqual(captured["urls"][-1], plain_ip_url)
 
-        with (
-            patch.object(droidbridge, "probe_proxy", return_value=(True, 2)),
-            patch.object(droidbridge.urllib.request, "build_opener", return_value=FakeOpener([b"<html>error</html>", b"not-an-ip"])),
-        ):
-            bad_body = droidbridge.query_exit_ip(cfg)
+        bad_body = query(b"<html>error</html>", b"{}", b"not-an-ip")
         self.assertFalse(bad_body["ok"])
         self.assertIn("异常", bad_body["error"])
 
-        with (
-            patch.object(droidbridge, "probe_proxy", return_value=(True, 2)),
-            patch.object(droidbridge.urllib.request, "build_opener", return_value=FakeOpener([TimeoutError("timed out")])),
-        ):
-            timed_out = droidbridge.query_exit_ip(cfg)
+        timed_out = query(TimeoutError("timed out"), TimeoutError("timed out"), TimeoutError("timed out"))
         self.assertFalse(timed_out["ok"])
         self.assertIn("超时", timed_out["error"])
 
     def test_close_ui_windows_and_tray_quit_close_only_app_windows(self):
         fake_windows = {
             101: (True, "Chrome_WidgetWin_1", 4001, droidbridge.UI_WINDOW_TITLE),
-            102: (True, "Chrome_WidgetWin_1", 4002, droidbridge.UI_WINDOW_TITLE + " - Google Chrome"),
+            102: (True, "Chrome_WidgetWin_1", 4002, droidbridge.UI_WINDOW_TITLE),
             103: (True, "CabinetWClass", 4003, "DroidBridge"),
-            104: (True, "Chrome_WidgetWin_1", 4010, "127.0.0.1:54665"),
+            104: (True, "Chrome_WidgetWin_1", 4010, "Test · DroidBridge 手机应用"),
             105: (False, "Chrome_WidgetWin_1", 4010, droidbridge.UI_WINDOW_TITLE),
         }
         closed_hwnds = []

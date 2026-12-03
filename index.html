@@ -376,6 +376,7 @@
   .exit-ip-val:not(:disabled):hover{color:hsl(var(--primary))}
   .exit-ip-val:disabled{cursor:default;color:hsl(var(--muted))}
   .exit-ip-val.bad{color:hsl(var(--red))}
+  .exit-ip-tags{margin-top:4px;display:flex;flex-wrap:wrap;gap:var(--space-1)}
   .exit-ip-details{margin-top:6px;display:grid;gap:3px}
   .exit-ip-row{display:flex;align-items:baseline;justify-content:space-between;gap:var(--space-2);font-size:var(--text-xs)}
   .exit-ip-row span{color:hsl(var(--muted));flex:none;white-space:nowrap}
@@ -1189,7 +1190,7 @@
 
             <div class="exit-ip-wrap" id="exitIpWrap">
               <div class="exit-ip-head">
-                <span title="经由手机上游访问 https://api.ip.sb/geoip 获取当前出口信息">出口 IP</span>
+                <span title="经由手机上游查询出口 IP 和归属信息">出口 IP</span>
                 <button type="button" class="exit-ip-refresh" id="btnRefreshExitIp" title="手动刷新出口 IP" aria-label="刷新出口 IP">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
                   <span>刷新</span>
@@ -1199,9 +1200,13 @@
                 <button type="button" class="exit-ip-val" id="exitIpVal" disabled title="点击复制出口 IP">查询中…</button>
                 <span class="badge proxy" id="exitIpCountryCode" hidden></span>
               </div>
+              <div class="exit-ip-tags" id="exitIpTags" hidden>
+                <span class="badge" id="exitIpFraudScore" title="IPPure 风险评分" hidden></span>
+                <span class="badge" id="exitIpResidential" title="IPPure 住宅 IP 判定" hidden></span>
+              </div>
               <div class="exit-ip-details" id="exitIpDetails" hidden>
                 <div class="exit-ip-row" id="exitIpLocRow" hidden><span>归属地</span><strong id="exitIpLoc"></strong></div>
-                <div class="exit-ip-row" id="exitIpIspRow" hidden><span>运营商</span><strong id="exitIpIsp"></strong></div>
+                <div class="exit-ip-row" id="exitIpIspRow" hidden><span id="exitIpIspLabel">运营商</span><strong id="exitIpIsp"></strong></div>
               </div>
               <div class="exit-ip-meta" id="exitIpMeta">来源 api.ip.sb · 手动刷新</div>
             </div>
@@ -2006,10 +2011,14 @@ function renderLogs(){
 function renderExitIp(){
   const valEl = $('#exitIpVal');
   const ccEl = $('#exitIpCountryCode');
+  const tagsEl = $('#exitIpTags');
+  const scoreTag = $('#exitIpFraudScore');
+  const residentialTag = $('#exitIpResidential');
   const detailsEl = $('#exitIpDetails');
   const locRow = $('#exitIpLocRow');
   const locEl = $('#exitIpLoc');
   const ispRow = $('#exitIpIspRow');
+  const ispLabel = $('#exitIpIspLabel');
   const ispEl = $('#exitIpIsp');
   const metaEl = $('#exitIpMeta');
   const btn = $('#btnRefreshExitIp');
@@ -2029,13 +2038,14 @@ function renderExitIp(){
   }
 
   const s = EXIT_IP_STATE;
+  tagsEl.hidden = true;
   if(EXIT_IP_LOADING && !s){
     valEl.textContent = '查询中…';
     valEl.className = 'exit-ip-val';
     valEl.disabled = true;
     ccEl.hidden = true;
     detailsEl.hidden = true;
-    metaEl.textContent = '正在通过手机上游访问 api.ip.sb…';
+    metaEl.textContent = '正在通过手机上游查询出口 IP…';
     metaEl.className = 'exit-ip-meta';
     dockIp.textContent = '查询中…';
     dockIp.disabled = true;
@@ -2056,6 +2066,13 @@ function renderExitIp(){
     return;
   }
   if(s.ok && s.ip){
+    let source = 'api.ip.sb';
+    try{ source = new URL(s.source).hostname || source; }catch(e){}
+    let tagSource = '';
+    if(s.tag_source){
+      try{ tagSource = new URL(s.tag_source).hostname; }catch(e){}
+    }
+    const sources = tagSource && tagSource !== source ? `${source} + ${tagSource}` : source;
     valEl.textContent = s.ip;
     valEl.className = 'exit-ip-val';
     valEl.disabled = false;
@@ -2064,6 +2081,14 @@ function renderExitIp(){
     const cc = (s.country_code || '').trim();
     ccEl.textContent = cc;
     ccEl.hidden = !cc;
+
+    const hasScore = Number.isFinite(s.fraud_score);
+    const hasResidential = typeof s.is_residential === 'boolean';
+    scoreTag.hidden = !hasScore;
+    scoreTag.textContent = hasScore ? `风险分 ${s.fraud_score}` : '';
+    residentialTag.hidden = !hasResidential;
+    residentialTag.textContent = hasResidential ? (s.is_residential ? '住宅 IP' : '非住宅 IP') : '';
+    tagsEl.hidden = !hasScore && !hasResidential;
 
     const loc = (s.location || '').trim();
     const ispParts = [];
@@ -2076,20 +2101,21 @@ function renderExitIp(){
     locEl.title = s.timezone ? `${loc}（${s.timezone}）` : loc;
 
     ispRow.hidden = !ispText;
+    ispLabel.textContent = source === 'my.ippure.com' ? 'ASN 组织' : '运营商';
     ispEl.textContent = ispText;
     ispEl.title = ispText;
 
     detailsEl.hidden = !loc && !ispText;
 
     const lat = typeof s.latency_ms === 'number' && s.latency_ms > 0 ? ` · ${s.latency_ms}ms` : '';
-    metaEl.textContent = EXIT_IP_LOADING ? '正在刷新出口 IP…' : `api.ip.sb · ${s.checked_at || ''} 更新${lat}`;
+    metaEl.textContent = EXIT_IP_LOADING ? '正在刷新出口 IP…' : `${sources} · ${s.checked_at || ''} 更新${lat}`;
     metaEl.className = 'exit-ip-meta';
 
     dockIp.textContent = s.ip;
     dockIp.disabled = false;
     dockIp.title = `点击复制出口 IP（${s.ip}）`;
     const dockMeta = [cc, s.isp || loc].filter(Boolean).join(' · ');
-    dockSub.textContent = dockMeta || 'api.ip.sb';
+    dockSub.textContent = dockMeta || source;
   }else{
     valEl.textContent = '未获取';
     valEl.className = 'exit-ip-val bad';
