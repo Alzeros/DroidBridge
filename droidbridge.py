@@ -16,15 +16,18 @@ from __future__ import annotations
 import configparser
 import ctypes
 import csv
+import http.client
 import io
 import ipaddress
 import json
+import math
 import os
 import re
 import select
 import secrets
 import shutil
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -41,9 +44,14 @@ from urllib.parse import parse_qs, urlparse, urlsplit, urlunsplit
 
 import conn_tracker
 import scrcpy_bridge
+import win32_local
 
 ROOT = Path(__file__).resolve().parent
-CONFIG_PATH = ROOT / "config.json"
+USER_DATA_DIR = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "DroidBridge"
+if os.name != "nt":
+    USER_DATA_DIR = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / "DroidBridge"
+CONFIG_PATH = USER_DATA_DIR / "config.json"
+RUNTIME_PATH = USER_DATA_DIR / "runtime.json"
 RULES_EXAMPLE_PATH = ROOT / "rules.example.yaml"
 HTML_PATH = ROOT / "index.html"
 ICO_PATH = ROOT / "droidbridge.ico"
@@ -51,9 +59,9 @@ PNG_PATH = ROOT / "droidbridge.png"
 SVG_PATH = ROOT / "droidbridge.svg"
 PROFILES_DIR = ROOT / "profiles"
 BUNDLED_ADB_PATH = ROOT / "vendor" / "platform-tools" / ("adb.exe" if os.name == "nt" else "adb")
-RUNTIME_PATH = Path(tempfile.gettempdir()) / "droidbridge_runtime.json"
 
 API_TOKEN = secrets.token_urlsafe(24)
+WS_PROTOCOL = "droidbridge"
 MAX_BODY_BYTES = 1_048_576
 MAX_PHONE_UPLOAD_BYTES = 512 * 1024 * 1024
 
@@ -148,6 +156,52 @@ _ui_url = ""
 
 # ---------------------------------------------------------------- config ----
 
+def _write_atomic(path, data):
+    fd, temp_path = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    temp_path = Path(temp_path)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        temp_path.replace(path)
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+
+def initialize_config_storage():
+    """Import the previous configuration once, after securing the destination."""
+    win32_local.protect_directory(CONFIG_PATH.parent)
+    if CONFIG_PATH.exists() or CONFIG_PATH.is_symlink():
+        win32_local.protect_file(CONFIG_PATH)
+        cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        _protect_rule_storage(rules_path(cfg))
+        return load_config()
+
+    legacy_config = ROOT / "config.json"
+    if legacy_config.is_file():
+        cfg = json.loads(legacy_config.read_text(encoding="utf-8"))
+    else:
+        cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+    proxy = cfg.setdefault("proxy", {})
+    legacy_rules = ROOT / str(proxy.get("rules_file") or "rules.yaml")
+    try:
+        legacy_content = legacy_rules.read_bytes()
+    except FileNotFoundError:
+        if legacy_rules != ROOT / "rules.yaml" or legacy_rules.is_symlink():
+            raise
+        legacy_content = RULES_EXAMPLE_PATH.read_bytes() if RULES_EXAMPLE_PATH.is_file() else None
+
+    proxy["rules_file"] = "rules.yaml"
+    active_rules = rules_path(cfg)
+    _protect_rule_storage(active_rules)
+    if legacy_content is not None:
+        if not active_rules.exists():
+            _write_atomic(active_rules, legacy_content)
+        elif legacy_rules.exists() and active_rules.read_bytes() != legacy_content:
+            raise OSError(f"规则迁移中止，以下两个文件内容不同\n{legacy_rules}\n{active_rules}")
+    save_config(cfg)
+    return load_config()
+
+
 def load_config():
     with _config_lock:
         if not CONFIG_PATH.exists():
@@ -178,25 +232,45 @@ def load_config():
 
 def save_config(cfg):
     with _config_lock:
-        tmp = CONFIG_PATH.with_suffix(".json.tmp")
-        with tmp.open("w", encoding="utf-8") as f:
-            json.dump(cfg, f, ensure_ascii=False, indent=2)
-        tmp.replace(CONFIG_PATH)
+        _write_atomic(CONFIG_PATH, json.dumps(cfg, ensure_ascii=False, indent=2).encode("utf-8"))
     _invalidate_proxy_route_cache()
 
 
 def rules_path(cfg):
     value = str(cfg.get("proxy", {}).get("rules_file") or "rules.yaml")
-    path = Path(value)
-    return path if path.is_absolute() else ROOT / path
+    root = CONFIG_PATH.parent.absolute()
+    path = Path(os.path.abspath(root / value))
+    if not path.is_relative_to(root) or path in {root, CONFIG_PATH.absolute(), root / "runtime.json"}:
+        raise ValueError("规则文件须位于 DroidBridge 用户数据目录内，且使用独立文件")
+    if os.name == "nt" and any(":" in part for part in path.relative_to(root).parts):
+        raise ValueError("规则文件路径不能包含数据流名称")
+    for component in (path, *path.parents):
+        if component == root:
+            break
+        try:
+            info = component.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ValueError(f"规则文件路径不能包含重解析点\n{component}")
+    return path
+
+
+def _protect_rule_storage(path):
+    root = CONFIG_PATH.parent.absolute()
+    for directory in reversed(path.parents):
+        if directory != root and directory.is_relative_to(root):
+            win32_local.protect_directory(directory)
+    if path.exists() or path.is_symlink():
+        win32_local.protect_file(path)
 
 
 def ensure_rules_file(cfg):
     path = rules_path(cfg)
-    if path.exists() or path != ROOT / "rules.yaml" or not RULES_EXAMPLE_PATH.is_file():
+    if path.exists() or path != CONFIG_PATH.parent.absolute() / "rules.yaml" or not RULES_EXAMPLE_PATH.is_file():
         return
     try:
-        path.write_text(RULES_EXAMPLE_PATH.read_text(encoding="utf-8"), encoding="utf-8")
+        _write_atomic(path, RULES_EXAMPLE_PATH.read_bytes())
     except OSError:
         pass
 
@@ -440,10 +514,8 @@ def save_rules_text(cfg: dict, content: str) -> RouteTable:
     normalized = content.replace("\r\n", "\n").replace("\r", "\n")
     if normalized and not normalized.endswith("\n"):
         normalized += "\n"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(normalized, encoding="utf-8")
-    tmp.replace(path)
+    _protect_rule_storage(path)
+    _write_atomic(path, normalized.encode("utf-8"))
     _invalidate_proxy_route_cache()
     return table
 
@@ -3187,6 +3259,12 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json({"ok": False, "error": "规则文件不能为空"}, 400)
                     return
                 new_rules_file = incoming["rules_file"].strip()
+                try:
+                    new_rules_path = rules_path({"proxy": {"rules_file": new_rules_file}})
+                    _protect_rule_storage(new_rules_path)
+                except (OSError, ValueError) as exc:
+                    self.send_json({"ok": False, "error": str(exc)}, 400)
+                    return
 
             restart_router = False
             with _config_lock:

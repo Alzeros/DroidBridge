@@ -42,15 +42,15 @@ Python 纯标准库实现，零第三方依赖。
 ## 快速使用
 
 1. **配置（可选）**
-   - 首次启动会自动生成本地 `config.json` 和 `rules.yaml`，也可以将 `config.example.json` 复制为 `config.json` 后按需修改手机上游、网关端口、规则文件与应用列表。
-   - `config.json` 与独立浏览器配置目录 `profiles/` 已加入 `.gitignore`，不会提交个人配置与内网规则。
+   - 活动的 `config.json` 和 `rules.yaml` 保存在 `%LOCALAPPDATA%\DroidBridge`，该目录的访问权限限于当前 Windows 用户、管理员和 SYSTEM。规则文件路径相对于该目录解析，也可指定该目录内的绝对路径。
+   - 升级时，请从托盘彻底退出旧实例再启动。首次启动会导入项目目录中的旧应用台配置和现用规则，并保留原文件供核对。全新安装会生成默认配置。
 2. **启动 DroidBridge**
    - `launch_droidbridge.vbs`：推荐方式，静默启动无控制台黑窗。
    - `launch_droidbridge.bat`：备选无黑窗启动脚本（适合 `.vbs` 被拦截的环境）。
    - `debug_droidbridge.bat`：保留控制台窗口启动，方便查看运行或报错输出。
 3. **配置分流**
    - 手机通过 ADB 把代理客户端的 HTTP 端口映射到电脑 `127.0.0.1:5038`，DroidBridge 默认把本地分流网关开在 `127.0.0.1:10086`。
-   - 在 `rules.yaml` 里填写公司网关的 `DIRECT` 规则。Mirasim 的代理设置填写 `127.0.0.1:10086`，并清空它自己的直连例外列表，让请求统一交给 DroidBridge 判断。
+   - 在 `rules.yaml` 里填写公司网关的 `DIRECT` 规则。将 Mirasim 加入应用台后，在 Mirasim 的代理设置填写 `127.0.0.1:10086`，并清空它自己的直连例外列表，让请求统一交给 DroidBridge 判断。
    - 所有请求固定进入 `10086`，没有其他旁路模式；需要直连的目标统一写成 `DIRECT` 规则。
    - 当前 YAML 支持 `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`（IPv4/IPv6）和最后一条 `MATCH`，动作支持 `DIRECT` 和 `PROXY`。`IP-CIDR` 只匹配请求中的 IP 字面量，不额外解析域名；`PROXY` 会转发到手机上游端口。
 4. **管理 ADB 转发（可选）**
