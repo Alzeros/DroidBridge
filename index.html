@@ -949,6 +949,9 @@
     border-radius:var(--radius-sm);background:hsl(var(--surface-soft));color:hsl(var(--text));font-size:var(--text-md);outline:none;
   }
   .modal input:focus,.modal select:focus{border-color:hsl(var(--primary))}
+  .modal .modal-check{display:flex;align-items:center;gap:var(--space-2)}
+  .modal .modal-check input{width:auto;margin:0;padding:0;accent-color:hsl(var(--primary))}
+  .modal .modal-check input:focus-visible{outline:2px solid hsl(var(--primary));outline-offset:2px}
   .input-row{display:flex;gap:var(--space-2);margin-top:5px}
   .input-row input{margin-top:0;flex:1}
   .input-row .btn{flex:none}
@@ -1288,13 +1291,14 @@
       <div class="events-bar" id="eventsBar">
         <div class="search event-search">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-          <input id="eventSearch" type="search" placeholder="搜索域名、命中规则、错误信息或时间…" aria-label="搜索分流记录">
+          <input id="eventSearch" type="search" placeholder="搜索域名、进程、PID、规则或原因…" aria-label="搜索分流记录">
           <button class="search-clear" id="btnEventSearchClear" type="button" hidden aria-label="清除分流搜索">×</button>
         </div>
         <div class="chips" id="eventChips" role="group" aria-label="分流筛选">
           <button class="chip tiny active" type="button" data-efilter="all">全部</button>
           <button class="chip tiny" type="button" data-efilter="PROXY">走代理</button>
           <button class="chip tiny" type="button" data-efilter="DIRECT">直连</button>
+          <button class="chip tiny" type="button" data-efilter="REJECT">拦截</button>
           <button class="chip tiny" type="button" data-efilter="ERROR">错误</button>
         </div>
         <button class="btn tiny" id="btnClearEvents" type="button">清空</button>
@@ -1646,6 +1650,7 @@
         <option value="generic">普通应用（仅环境变量）</option>
       </select>
     </label>
+    <label class="modal-check"><input id="fAllowProxyChildren" type="checkbox">允许子进程使用网关</label>
     <label>备注<input id="fNote" placeholder="可选"></label>
     <div class="ff-tools" id="ffProfileTools" hidden>
       <div class="ff-tools-head"><span>Firefox 独立配置目录</span></div>
@@ -1741,6 +1746,7 @@ let PHONE_APP_FILTER = 'user';
 let PHONE_APP_OPENING = '';
 let STATE = null;
 let EDIT_ID = null;
+let EDIT_FROM_REJECTION = false;
 let LOGS = [];
 let inspectTimer = null;
 let ACTIVE_VIEW = 'apps';
@@ -3001,11 +3007,20 @@ async function closeAllConnections(){
 }
 
 /* Traffic Events */
+const EVENT_LABELS = {PROXY:'走代理', DIRECT:'直连', REJECT:'拦截'};
+function eventTitle(event){
+  if(event.action !== 'REJECT') return event.host || '';
+  const process = event.process || '未知进程';
+  return event.pid > 0 ? `${process} · PID ${event.pid}` : process;
+}
+function normalizedAppPath(path){
+  return String(path || '').trim().replaceAll('\\', '/');
+}
 function eventMatches(e){
   if(EVENT_FILTER !== 'all' && (e.action || '').toUpperCase() !== EVENT_FILTER) return false;
   if(EVENT_QUERY){
     const q = EVENT_QUERY.toLowerCase();
-    const hay = [e.host, e.rule, e.error, e.action, e.time].join(' ').toLowerCase();
+    const hay = [eventTitle(e), e.process_path, e.rule, e.error, e.action, EVENT_LABELS[e.action], e.time].join(' ').toLowerCase();
     if(!hay.includes(q)) return false;
   }
   return true;
@@ -3018,7 +3033,7 @@ function renderEvents(){
   const recentText = $('#recentTrafficText');
   const jumpBtn = $('#btnJumpTraffic');
   const events = STATE.proxy_events || [];
-  const hasErr = events.some(e => !e.ok);
+  const hasErr = events.some(e => !e.ok && e.action !== 'REJECT');
   const filtered = events.filter(eventMatches);
 
   const hasRulesErr = !!(STATE && STATE.routing_rules_error);
@@ -3032,8 +3047,7 @@ function renderEvents(){
   if(events.length){
     const recent = events.slice(0,2).map(e => {
       const act = (e.action || '').toUpperCase();
-      const lbl = act === 'PROXY' ? '走代理' : act === 'DIRECT' ? '直连' : '错误';
-      return `<strong>${esc(e.host)}</strong> ${lbl}`;
+      return `<strong>${esc(eventTitle(e))}</strong> ${EVENT_LABELS[act] || '错误'}`;
     }).join(' · ');
     recentText.innerHTML = `最近分流：${recent}`;
     jumpBtn.textContent = `查看全部 ${events.length} 条分流记录 ›`;
@@ -3042,7 +3056,8 @@ function renderEvents(){
     jumpBtn.textContent = '查看分流中心 ›';
   }
 
-  const sig = JSON.stringify([EVENT_FILTER, EVENT_QUERY, events.length, filtered]);
+  const appPaths = new Set((STATE.apps || []).map(app => normalizedAppPath(app.resolved_exe || app.exe)));
+  const sig = JSON.stringify([EVENT_FILTER, EVENT_QUERY, events.length, filtered, [...appPaths]]);
   if(sig === lastEventsSig) return;
   lastEventsSig = sig;
   if(!filtered.length){
@@ -3062,20 +3077,25 @@ function renderEvents(){
   }
   body.innerHTML = filtered.map(e => {
     const act = (e.action || '').toUpperCase();
-    const cls = act === 'PROXY' ? 'proxy' : act === 'DIRECT' ? 'direct' : 'bad';
-    const label = act === 'PROXY' ? '走代理' : act === 'DIRECT' ? '直连' : '错误';
+    const cls = act === 'PROXY' ? 'proxy' : act === 'DIRECT' ? 'direct' : act === 'REJECT' ? 'warn' : 'bad';
+    const label = EVENT_LABELS[act] || '错误';
+    const title = eventTitle(e);
+    const detail = e.process_path || e.rule;
     const nextAct = act === 'PROXY' ? 'DIRECT' : (act === 'DIRECT' ? 'PROXY' : '');
     const quickBtn = nextAct && e.host
       ? `<button class="event-quick-btn" type="button" data-qhost="${esc(e.host)}" data-qact="${nextAct}" title="将 ${esc(e.host)} 设为${nextAct === 'DIRECT' ? '直连' : '走代理'}">${nextAct === 'DIRECT' ? '改直连' : '改代理'}</button>`
       : '';
+    const addAppBtn = act === 'REJECT' && e.pid > 0 && e.process_path && !appPaths.has(normalizedAppPath(e.process_path))
+      ? `<button class="event-quick-btn" type="button" data-qapp-path="${esc(e.process_path)}" data-qapp-name="${esc(e.process || '')}" title="将此进程加入应用台">加入应用台</button>`
+      : '';
     return `<div class="event-row">
       <span class="event-time">${esc(e.time || '')}</span>
       <span class="event-host">
-        <span class="h" title="${esc(e.host)}">${esc(e.host)}</span>
-        ${e.rule ? `<span class="r" title="${esc(e.rule)}">${esc(e.rule)}</span>` : ''}
+        <span class="h" title="${esc(title)}">${esc(title)}</span>
+        ${detail ? `<span class="r" title="${esc(detail)}">${esc(detail)}</span>` : ''}
         ${e.error ? `<span class="e" title="${esc(e.error)}">${esc(e.error)}</span>` : ''}
       </span>
-      <span class="event-side"><span class="badge ${cls}">${label}</span>${quickBtn}</span>
+      <span class="event-side"><span class="badge ${cls}">${label}</span>${quickBtn}${addAppBtn}</span>
     </div>`;
   }).join('');
 }
@@ -3189,13 +3209,15 @@ async function refresh(){
 }
 
 /* App Editor Modal */
-function openEditor(app){
-  EDIT_ID = app ? app.id : null;
-  $('#editorTitle').textContent = app ? '编辑应用' : '添加应用';
+function openEditor(app, {fromRejection = false} = {}){
+  EDIT_ID = app?.id ?? null;
+  EDIT_FROM_REJECTION = fromRejection;
+  $('#editorTitle').textContent = EDIT_ID ? '编辑应用' : '添加应用';
   $('#fName').value = app ? app.name : '';
   $('#fExe').value = app ? app.exe : '';
   $('#fArgs').value = app ? (app.args||'') : '';
   $('#fKind').value = app ? (app.kind||'auto') : 'auto';
+  $('#fAllowProxyChildren').checked = app?.allow_proxy_children === true;
   $('#fNote').value = app ? (app.note||'') : '';
   $('#inspectBox').className = 'inspect';
   $('#inspectBox').textContent = '输入路径后自动识别网络栈类型';
@@ -3204,15 +3226,16 @@ function openEditor(app){
   $('#ffProfilePath').textContent = showFf ? app.firefox_profile_dir : '';
   $('#editor').hidden = false;
   $('#fName').focus();
-  if(app) inspect();
+  if(app?.exe) inspect();
 }
-function closeEditor(){ $('#editor').hidden = true; EDIT_ID = null; }
+function closeEditor(){ $('#editor').hidden = true; EDIT_ID = null; EDIT_FROM_REJECTION = false; }
 async function inspect(){
   const val = $('#fExe').value.trim();
   const box = $('#inspectBox');
   if(!val){ box.className = 'inspect'; box.textContent = '输入路径后自动识别网络栈类型'; return; }
   try{
     const r = await api('/api/inspect?path=' + encodeURIComponent(val));
+    if($('#editor').hidden || $('#fExe').value.trim() !== val) return;
     if(!r.exists){ box.className = 'inspect bad'; box.textContent = '路径无效或文件不存在：' + r.path; return; }
     box.className = 'inspect good';
     box.textContent = r.native_browser
@@ -3222,18 +3245,35 @@ async function inspect(){
       : r.kind==='firefox'
       ? `识别为 Firefox / Gecko（${r.evidence.length} 项特征）→ 独立配置目录 + user.js 注入（不影响日常 Firefox）`
       : `识别为普通应用 → 仅注入环境变量（如需走 Chromium / Firefox 参数请手动改类型）`;
-  }catch(e){ box.className = 'inspect bad'; box.textContent = '识别失败: ' + e; }
+  }catch(e){
+    if($('#editor').hidden || $('#fExe').value.trim() !== val) return;
+    box.className = 'inspect bad'; box.textContent = '识别失败: ' + e;
+  }
 }
 async function saveEditor(){
+  const saveBtn = $('#btnSave');
+  if(saveBtn.disabled) return;
   const body = {
     id: EDIT_ID, name: $('#fName').value.trim(), exe: $('#fExe').value.trim(),
-    args: $('#fArgs').value.trim(), kind: $('#fKind').value, note: $('#fNote').value.trim()
+    args: $('#fArgs').value.trim(), kind: $('#fKind').value, note: $('#fNote').value.trim(),
+    allow_proxy_children: $('#fAllowProxyChildren').checked
   };
-  const label = EDIT_ID ? '已更新' : '已添加';
-  const r = await api(EDIT_ID ? '/api/app/update' : '/api/app/add', body);
-  if(!r.ok){ toast(r.error||'保存失败', {type:'err'}); log('保存失败: '+(r.error||''), 'err'); return; }
-  STATE = r.state; render(); closeEditor();
-  log(`${label}应用：${body.name}`, 'ok'); toast('已保存', {type:'ok'});
+  if(EDIT_FROM_REJECTION) body.from_rejection = true;
+  const editing = !!EDIT_ID;
+  saveBtn.disabled = true;
+  try{
+    const r = await api(editing ? '/api/app/update' : '/api/app/add', body);
+    if(!r.ok){ toast(r.error||'保存失败', {type:'err'}); log('保存失败: '+(r.error||''), 'err'); return; }
+    STATE = r.state; render(); closeEditor();
+    if(r.already_registered){ toast('该程序已在应用台'); return; }
+    log(`${editing ? '已更新' : '已添加'}应用：${body.name}`, 'ok');
+    toast('已保存', {type:'ok'});
+  }catch(e){
+    toast('保存失败，请重试', {type:'err'});
+    log('保存失败: ' + e, 'err');
+  }finally{
+    saveBtn.disabled = false;
+  }
 }
 async function doLaunch(id, force=false){
   const r = await api('/api/launch', {id, force});
@@ -3303,13 +3343,17 @@ async function removeApp(id){
   const r = await api('/api/app/delete', {id});
   if(!r.ok){ toast(r.error||'移除失败', {type:'err'}); log('移除失败: '+(r.error||''), 'err'); return; }
   STATE = r.state; render(); log('已移除应用：'+(a?a.name:id), 'info');
-  if(a){
-    const restore = {id:a.id, name:a.name, exe:a.exe, args:a.args||'', kind:a.kind||'auto', note:a.note||''};
-    toast(`已移除「${a.name}」`, {action:{label:'撤销', fn:async ()=>{
+  const deletedApp = r.deleted_app || a;
+  if(deletedApp){
+    const restore = {
+      id:deletedApp.id, name:deletedApp.name, exe:deletedApp.exe, args:deletedApp.args||'',
+      kind:deletedApp.kind||'auto', note:deletedApp.note||'', allow_proxy_children:deletedApp.allow_proxy_children===true
+    };
+    toast(`已移除「${deletedApp.name}」`, {action:{label:'撤销', fn:async ()=>{
       const rr = await api('/api/app/add', restore);
       if(!rr.ok){ toast(rr.error||'撤销失败', {type:'err'}); return; }
       STATE = rr.state; render();
-      log('已撤销移除：'+a.name, 'ok'); toast('已恢复「'+a.name+'」', {type:'ok'});
+      log('已撤销移除：'+deletedApp.name, 'ok'); toast('已恢复「'+deletedApp.name+'」', {type:'ok'});
     }}});
   }
 }
@@ -5046,6 +5090,14 @@ $('#btnAdbUnforward').onclick = async () => {
 };
 
 $('#eventsBody').addEventListener('click', async e => {
+  const appBtn = e.target.closest('button[data-qapp-path]');
+  if(appBtn){
+    openEditor({
+      name: appBtn.dataset.qappName || appBtn.dataset.qappPath.split(/[\\/]/).pop(),
+      exe: appBtn.dataset.qappPath,
+    }, {fromRejection:true});
+    return;
+  }
   const btn = e.target.closest('button[data-qhost]');
   if(!btn || btn.disabled) return;
   const host = btn.dataset.qhost;

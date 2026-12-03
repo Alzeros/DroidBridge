@@ -2,14 +2,18 @@
 
 import http.client
 import json
+import os
 import socket
 import tempfile
 import threading
 import unittest
+import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
+import conn_tracker
 import droidbridge
 
 
@@ -47,11 +51,24 @@ class RoutingTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         root = Path(directory.name)
-        config_path = root / "config.json"
+        self.config_path = root / "config.json"
         self.rules_path = root / "rules.yaml"
-        patcher = patch.object(droidbridge, "CONFIG_PATH", config_path)
+        patcher = patch.object(droidbridge, "CONFIG_PATH", self.config_path)
         patcher.start()
         self.addCleanup(patcher.stop)
+        self.app_path = root / "installed" / "Browser.exe"
+        self.client_owner = (4242, self.app_path.name, str(self.app_path))
+        self.client_ancestors = []
+        self.verified_ancestors = []
+        registry = conn_tracker.ConnectionRegistry(
+            owner_resolver=lambda *_args, **_kwargs: conn_tracker.TcpProcessOwner(*self.client_owner, 100),
+            ancestor_resolver=lambda _pid, expected_creation=None: (
+                self.client_ancestors if expected_creation is None else self.verified_ancestors
+            ),
+        )
+        registry_patcher = patch.object(droidbridge, "_conn_registry", registry)
+        registry_patcher.start()
+        self.addCleanup(registry_patcher.stop)
         self.origin = self.serve(ThreadingHTTPServer(("127.0.0.1", 0), TestPeer))
         self.upstream = self.serve(ThreadingHTTPServer(("127.0.0.1", 0), TestPeer))
         self.origin.requests = []
@@ -61,13 +78,13 @@ class RoutingTests(unittest.TestCase):
             "DOMAIN,127.0.0.1,DIRECT",
             "MATCH,PROXY",
         )
-        config_path.write_text(json.dumps({
+        self.config_path.write_text(json.dumps({
             "proxy": {
                 "host": "127.0.0.1",
                 "port": self.upstream.server_address[1],
                 "rules_file": str(self.rules_path),
             },
-            "apps": [],
+            "apps": [{"id": "browser", "exe": str(self.app_path)}],
         }), encoding="utf-8")
         self.router = self.serve(droidbridge.ProxyServer(("127.0.0.1", 0), droidbridge.ProxyHandler))
 
@@ -96,6 +113,145 @@ class RoutingTests(unittest.TestCase):
             self.assertTrue(line, "CONNECT response ended before its headers")
             if line == b"\r\n":
                 break
+
+    def assert_proxy_disconnects(self, request):
+        with socket.create_connection(self.router.server_address, timeout=3) as client:
+            try:
+                client.sendall(request)
+                response = client.recv(4096)
+            except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+                response = b""
+        self.assertEqual(response, b"")
+
+    def test_gateway_rejects_a_same_named_executable_before_http_parsing(self):
+        unregistered_path = self.app_path.parent.parent / "download" / self.app_path.name
+        self.client_owner = (5151, unregistered_path.name, str(unregistered_path))
+        self.client_ancestors = [{"pid": 4242, "process": self.app_path.name, "process_path": str(self.app_path)}]
+        with patch.object(droidbridge, "_proxy_events", []):
+            self.assert_proxy_disconnects(b"UNSUPPORTED / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            with patch.object(droidbridge, "probe_proxy", return_value=(True, 0)):
+                events = droidbridge.make_state()["proxy_events"]
+        self.assertEqual(len(events), 1)
+        event = events[0]
+        self.assertEqual(event["action"], "REJECT")
+        self.assertFalse(event["ok"])
+        self.assertEqual(event["host"], "")
+        self.assertEqual(event["pid"], 5151)
+        self.assertEqual(event["process"], unregistered_path.name)
+        self.assertEqual(event["process_path"], str(unregistered_path))
+        self.assertEqual(event["error"], "进程没有网关访问权限")
+
+    def test_gateway_rejects_a_client_without_an_executable_path(self):
+        self.client_owner = (5151, self.app_path.name, "")
+        with patch.object(droidbridge, "_proxy_events", []) as events:
+            self.assert_proxy_disconnects(b"CONNECT localhost:443 HTTP/1.1\r\nHost: localhost:443\r\n\r\n")
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0]["error"], "无法获取客户端进程路径")
+        self.assertEqual(self.upstream.requests, [])
+
+    def test_gateway_records_unidentified_clients_and_skips_its_own_probe(self):
+        with patch.object(droidbridge, "_proxy_events", []) as events:
+            self.client_owner = (0, "", "")
+            self.assert_proxy_disconnects(b"CONNECT localhost:443 HTTP/1.1\r\nHost: localhost:443\r\n\r\n")
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0]["error"], "无法识别客户端进程")
+            self.client_owner = (os.getpid(), "python.exe", "")
+            self.assert_proxy_disconnects(b"")
+            self.assertEqual(len(events), 1)
+
+    def test_registering_a_rejected_process_allows_new_connections(self):
+        helper = self.app_path.with_name("helper.exe")
+        helper.parent.mkdir()
+        helper.touch()
+        self.client_owner = (5151, helper.name, str(helper))
+        self.assert_proxy_disconnects(b"CONNECT localhost:443 HTTP/1.1\r\nHost: localhost:443\r\n\r\n")
+
+        desktop_client = patch.object(droidbridge.Handler, "_is_desktop_client", return_value=True)
+        desktop_client.start()
+        self.addCleanup(desktop_client.stop)
+        api = self.serve(ThreadingHTTPServer(("127.0.0.1", 0), droidbridge.Handler))
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+        def add_app(path):
+            body = {"name": "Helper", "exe": str(path), "from_rejection": True, "allow_proxy_children": False}
+            request = urllib.request.Request(
+                f"http://127.0.0.1:{api.server_port}/api/app/add",
+                data=json.dumps(body).encode("utf-8"),
+                headers={"X-DroidBridge-Token": droidbridge.API_TOKEN, "Content-Type": "application/json"},
+            )
+            with opener.open(request, timeout=3) as response:
+                return json.load(response)
+
+        self.assertTrue(add_app(helper)["ok"])
+        self.assertEqual(self.post("127.0.0.1"), (200, b"prompt"))
+        duplicate = add_app(helper)
+        self.assertTrue(duplicate["ok"])
+        self.assertEqual(len(duplicate["state"]["apps"]), 2)
+        self.assertTrue(duplicate["already_registered"])
+
+        with self.assertRaises(urllib.error.HTTPError) as rejected:
+            add_app(helper.with_name("missing.exe"))
+        with rejected.exception as response:
+            self.assertEqual(response.code, 400)
+        self.assertEqual(len(droidbridge.load_config()["apps"]), 2)
+
+    def test_gateway_inherits_access_from_an_opted_in_ancestor(self):
+        self.client_owner = (5151, "helper.exe", str(self.app_path.with_name("helper.exe")))
+        self.client_ancestors = [
+            {"pid": 4343, "process": "node.exe", "process_path": str(self.app_path.with_name("node.exe"))},
+            {"pid": 4242, "process": self.app_path.name, "process_path": str(self.app_path)},
+        ]
+        self.verified_ancestors = list(self.client_ancestors)
+        cfg = droidbridge.load_config()
+        cfg["apps"][0]["allow_proxy_children"] = True
+        droidbridge.save_config(cfg)
+        try:
+            response = self.post("127.0.0.1")
+        except http.client.RemoteDisconnected:
+            response = None
+        self.assertEqual(response, (200, b"prompt"))
+
+        cfg["apps"][0]["allow_proxy_children"] = False
+        droidbridge.save_config(cfg)
+        self.assert_proxy_disconnects(b"CONNECT localhost:443 HTTP/1.1\r\nHost: localhost:443\r\n\r\n")
+
+        cfg["apps"][0]["allow_proxy_children"] = True
+        droidbridge.save_config(cfg)
+        self.verified_ancestors = []
+        self.assert_proxy_disconnects(b"CONNECT localhost:443 HTTP/1.1\r\nHost: localhost:443\r\n\r\n")
+
+    def test_gateway_reloads_allowed_app_paths_after_config_changes(self):
+        self.assertEqual(self.post("127.0.0.1"), (200, b"prompt"))
+        cfg = droidbridge.load_config()
+        apps = cfg["apps"]
+        cfg["apps"] = []
+        droidbridge.save_config(cfg)
+        self.assert_proxy_disconnects(b"CONNECT localhost:443 HTTP/1.1\r\nHost: localhost:443\r\n\r\n")
+        self.assertEqual(self.upstream.requests, [])
+        cfg["apps"] = apps
+        droidbridge.save_config(cfg)
+        self.assertEqual(self.post("127.0.0.1"), (200, b"prompt"))
+
+    def test_gateway_resolves_registered_executable_links_on_each_connection(self):
+        self.app_path.parent.mkdir()
+        self.app_path.touch()
+        link = self.app_path.parent.parent / "Launcher.exe"
+        try:
+            link.symlink_to(self.app_path)
+        except (OSError, NotImplementedError) as e:
+            self.skipTest(f"File symlinks unavailable: {e}")
+        cfg = droidbridge.load_config()
+        cfg["apps"][0]["exe"] = str(link)
+        droidbridge.save_config(cfg)
+        self.assertEqual(self.post("127.0.0.1"), (200, b"prompt"))
+
+        new_exe = self.app_path.with_name("Updated.exe")
+        new_exe.touch()
+        link.unlink()
+        link.symlink_to(new_exe)
+        self.assert_proxy_disconnects(b"CONNECT localhost:443 HTTP/1.1\r\nHost: localhost:443\r\n\r\n")
+        self.client_owner = (5151, new_exe.name, str(new_exe))
+        self.assertEqual(self.post("127.0.0.1"), (200, b"prompt"))
 
     def test_http_body_and_target_on_each_route(self):
         self.assertEqual(self.post("127.0.0.1"), (200, b"prompt"))

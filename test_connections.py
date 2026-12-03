@@ -1,12 +1,17 @@
 import json
 import os
 import socket
+import struct
+import sys
+import tempfile
 import threading
 import time
 import unittest
 import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
 
 import conn_tracker
 
@@ -193,6 +198,31 @@ class ConnectionTrackerUnitTests(unittest.TestCase):
             [{"pid": 24724, "process": "Mirasim.exe", "process_path": r"C:\Apps\Mirasim.exe"}],
         )
 
+    def test_verified_ancestors_stop_at_missing_or_reused_processes(self):
+        tree = {10: (20, "helper.exe"), 20: (30, "node.exe"), 30: (0, "parent.exe")}
+        meta = {
+            10: ("helper.exe", r"C:\Apps\helper.exe", 300),
+            20: ("node.exe", r"C:\Apps\node.exe", 200),
+            30: ("parent.exe", r"C:\Apps\parent.exe", 100),
+        }
+
+        def parents(created_at):
+            return conn_tracker.resolve_process_ancestors(
+                10,
+                expected_creation=created_at,
+                _tree_provider=lambda force: tree if force else {},
+                _meta_provider=lambda pid: meta.get(pid, ("", "", 0)),
+            )
+
+        self.assertEqual([p["pid"] for p in parents(300)], [20, 30])
+        self.assertEqual(parents(299), [])
+        meta[30] = ("parent.exe", r"C:\Apps\parent.exe", 250)
+        self.assertEqual([p["pid"] for p in parents(300)], [20])
+        meta[20] = ("node.exe", "", 200)
+        self.assertEqual(parents(300), [])
+        meta.pop(20)
+        self.assertEqual(parents(300), [])
+
     def test_early_owner_info_and_zero_byte_anonymous_pruning(self):
         # Simulate client socket closing during upstream handshake: early resolve finds chrome.exe, later returns empty
         alive = {"open": True}
@@ -276,18 +306,46 @@ class ConnectionTrackerUnitTests(unittest.TestCase):
         client = socket.create_connection(("127.0.0.1", srv_port), timeout=3)
         accepted, client_addr = srv.accept()
         try:
-            pid, proc_name, proc_path = conn_tracker.resolve_local_tcp_owner(
-                client_addr,
-                srv_port,
-                exclude_pid=0,  # test explicitly connects from our own PID
-            )
-            self.assertEqual(pid, os.getpid())
+            current_pid = os.getpid()
+            stale = (time.monotonic(), "old.exe", r"C:\Old\old.exe", 0)
+            with patch.dict(conn_tracker._pid_cache, {current_pid: stale}):
+                pid, proc_name, proc_path = conn_tracker.resolve_local_tcp_owner(
+                    client_addr, srv_port, server_host="127.0.0.1"
+                )
+            self.assertEqual(pid, current_pid)
             self.assertTrue(proc_name.lower().startswith("python"), f"unexpected proc_name: {proc_name}")
-            self.assertTrue(proc_path.lower().endswith(".exe"), f"unexpected proc_path: {proc_path}")
+            self.assertEqual(
+                os.path.normcase(os.path.realpath(proc_path)),
+                os.path.normcase(os.path.realpath(sys.executable)),
+            )
+            self.assertEqual(
+                conn_tracker.resolve_local_tcp_owner(client_addr, srv_port, server_host="127.0.0.2"),
+                (0, "", ""),
+            )
         finally:
             client.close()
             accepted.close()
             srv.close()
+
+    @unittest.skipUnless(os.name == "nt", "Windows TCP owner timestamps")
+    def test_windows_tcp_owner_cannot_be_newer_than_the_connection(self):
+        address = "127.0.0.1"
+        client_port, server_port = 40000, 10086
+        row = struct.pack(
+            "<I4sI4sII", 7, socket.inet_aton(address), socket.htons(client_port),
+            socket.inet_aton(address), socket.htons(server_port), os.getpid(),
+        )
+        pid_table = struct.pack("<I", 1) + row
+        module_table = struct.pack("<I4x", 1) + row + struct.pack("<Q128x", 1)
+
+        def tcp_table(_family, table_class=conn_tracker.TCP_TABLE_OWNER_PID_ALL):
+            return pid_table if table_class == conn_tracker.TCP_TABLE_OWNER_PID_ALL else module_table
+
+        with patch.object(conn_tracker, "_query_tcp_table_bytes", side_effect=tcp_table):
+            self.assertEqual(
+                conn_tracker.resolve_local_tcp_owner((address, client_port), server_port, server_host=address),
+                (0, "", ""),
+            )
 
 
 class DroidBridgeActiveConnectionsIntegrationTests(unittest.TestCase):
@@ -295,6 +353,24 @@ class DroidBridgeActiveConnectionsIntegrationTests(unittest.TestCase):
         import droidbridge
 
         self.db = droidbridge
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        config_path = Path(directory.name) / "config.json"
+        config_path.write_text(json.dumps({
+            "proxy": {"rules_file": str(config_path.with_name("rules.yaml"))},
+            "apps": [{"id": "test-client", "exe": sys.executable}],
+        }), encoding="utf-8")
+        config_patcher = patch.object(droidbridge, "CONFIG_PATH", config_path)
+        config_patcher.start()
+        self.addCleanup(config_patcher.stop)
+        if os.name != "nt":
+            registry = conn_tracker.ConnectionRegistry(
+                owner_resolver=lambda *_args, **_kwargs: (os.getpid(), Path(sys.executable).name, sys.executable)
+            )
+            registry_patcher = patch.object(droidbridge, "_conn_registry", registry)
+            registry_patcher.start()
+            self.addCleanup(registry_patcher.stop)
+
         # Start a local echo server representing a long-lived HTTPS tunnel target
         self.echo_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.echo_srv.bind(("127.0.0.1", 0))
@@ -331,6 +407,9 @@ class DroidBridgeActiveConnectionsIntegrationTests(unittest.TestCase):
         threading.Thread(target=self.proxy_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
 
         # Start DroidBridge HTTP API server
+        desktop_client = patch.object(droidbridge.Handler, "_is_desktop_client", return_value=True)
+        desktop_client.start()
+        self.addCleanup(desktop_client.stop)
         self.api_srv = ThreadingHTTPServer(("127.0.0.1", 0), droidbridge.Handler)
         self.api_srv.daemon_threads = True
         self.api_port = self.api_srv.server_address[1]

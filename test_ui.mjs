@@ -668,13 +668,17 @@ async function startServer() {
       res.end(JSON.stringify({ ok: true, state }));
       return;
     }
-    if (url.pathname === '/api/app/delete' || url.pathname === '/api/app/add') {
+    if (['/api/app/delete', '/api/app/add', '/api/app/update'].includes(url.pathname)) {
       let body = '';
       for await (const chunk of req) body += chunk;
       const parsed = body ? JSON.parse(body) : {};
       requests.push({ path: url.pathname, body: parsed });
+      let deletedApp = null;
       if (url.pathname === '/api/app/delete') {
+        deletedApp = state.apps.find((app) => app.id === parsed.id) || null;
         state.apps = state.apps.filter((app) => app.id !== parsed.id);
+      } else if (url.pathname === '/api/app/update') {
+        Object.assign(state.apps.find((app) => app.id === parsed.id), parsed);
       } else {
         state.apps.push({
           id: parsed.id || `app_${Date.now()}`,
@@ -682,6 +686,7 @@ async function startServer() {
           exe: parsed.exe || '',
           args: parsed.args || '',
           kind: parsed.kind || 'auto',
+          allow_proxy_children: parsed.allow_proxy_children === true,
           effective_kind: parsed.kind === 'auto' ? 'generic' : (parsed.kind || 'generic'),
           note: parsed.note || '',
           exists: true,
@@ -692,7 +697,7 @@ async function startServer() {
           evidence: [],
         });
       }
-      res.end(JSON.stringify({ ok: true, removed: 1, state }));
+      res.end(JSON.stringify({ ok: true, removed: 1, deleted_app: deletedApp, state }));
       return;
     }
     if (url.pathname === '/api/quit') {
@@ -1339,6 +1344,64 @@ test('DroidBridge dashboard live chain, search, routing feed and undo', { timeou
     assert.equal(await browser.evaluate("!!document.querySelector('#btnClearEventFilters')"), true);
     await browser.evaluate("document.querySelector('#btnClearEventFilters').click()");
     assert.equal(await browser.evaluate("document.querySelectorAll('#eventsBody .event-row').length"), 3);
+
+    const blockedEvent = {
+      time: '14:03:12', host: '', action: 'REJECT', ok: false, pid: 5151,
+      process: 'helper.exe', process_path: 'C:\\Apps\\Bin\\helper.exe', error: '进程没有网关访问权限',
+    };
+    state.proxy_events.unshift(blockedEvent);
+    await browser.evaluate('refresh()');
+    await browser.evaluate("document.querySelector('#eventChips [data-efilter=\"REJECT\"]').click()");
+    const block = await browser.evaluate(`(() => {
+      const row = document.querySelector('#eventsBody .event-row');
+      return {
+        count: document.querySelectorAll('#eventsBody .event-row').length,
+        title: row.querySelector('.h').textContent,
+        path: row.querySelector('.r').textContent,
+        reason: row.querySelector('.e').textContent,
+        badge: row.querySelector('.badge').textContent,
+        hasRuleAction: !!row.querySelector('[data-qhost]'),
+        hasAppAction: !!row.querySelector('[data-qapp-path]'),
+      };
+    })()`);
+    assert.deepEqual(block, {
+      count: 1, title: 'helper.exe · PID 5151', path: blockedEvent.process_path,
+      reason: blockedEvent.error, badge: '拦截', hasRuleAction: false, hasAppAction: true,
+    });
+    const addFromEvent = "document.querySelector('#eventsBody [data-qapp-path]').click()";
+    const addRequestsBefore = requests.filter(r => r.path === '/api/app/add').length;
+    await browser.evaluate(addFromEvent);
+    await browser.waitFor("document.querySelector('#editor').hidden === false");
+    const appDraft = await browser.evaluate(`({
+      name: document.querySelector('#fName').value,
+      exe: document.querySelector('#fExe').value,
+      title: document.querySelector('#editorTitle').textContent,
+      allowChildren: document.querySelector('#fAllowProxyChildren').checked,
+    })`);
+    assert.deepEqual(appDraft, {name: 'helper.exe', exe: blockedEvent.process_path, title: '添加应用', allowChildren: false});
+    await browser.evaluate("document.querySelector('#btnCancel').click()");
+    assert.equal(requests.filter(r => r.path === '/api/app/add').length, addRequestsBefore);
+    await browser.evaluate(addFromEvent);
+    await browser.evaluate("document.querySelector('#btnSave').click()");
+    await browser.waitFor("document.querySelector('#editor').hidden === true");
+    const savedApp = requests.findLast(r => r.path === '/api/app/add').body;
+    assert.equal(savedApp.exe, blockedEvent.process_path);
+    assert.equal(savedApp.from_rejection, true);
+    assert.equal(savedApp.allow_proxy_children, false);
+    assert.equal(await browser.evaluate("document.querySelector('#eventsBody [data-qapp-path]') === null"), true);
+    await browser.evaluate(`(() => {
+      const input = document.querySelector('#eventSearch');
+      input.value = '5151';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    assert.equal(await browser.evaluate("document.querySelectorAll('#eventsBody .event-row').length"), 1);
+    state.apps = state.apps.filter(app => app.exe !== blockedEvent.process_path);
+    state.proxy_events = state.proxy_events.filter(event => event.action !== 'REJECT');
+    await browser.evaluate('refresh()');
+    await browser.evaluate(`(() => {
+      document.querySelector('#btnEventSearchClear').click();
+      document.querySelector('#eventChips [data-efilter="all"]').click();
+    })()`);
 
     const largeRenderCount = await browser.evaluate(`(() => {
       const backup = STATE.proxy_events.slice();
@@ -2098,7 +2161,7 @@ test('DroidBridge dashboard live chain, search, routing feed and undo', { timeou
       return { shown, fields };
     })()`);
     assert.equal(ffVisible.shown, true);
-    assert.deepEqual(ffVisible.fields, ['fName', 'fExe', 'fArgs', 'fKind', 'fNote']);
+    assert.deepEqual(ffVisible.fields, ['fName', 'fExe', 'fArgs', 'fKind', 'fAllowProxyChildren', 'fNote']);
 
     const trayFooter = await browser.evaluate(`(() => {
       STATE.tray_active = true;
@@ -2119,8 +2182,15 @@ test('DroidBridge dashboard live chain, search, routing feed and undo', { timeou
 
   await t.test('delete asks in-app and undo restores the app', async () => {
     await browser.evaluate("document.querySelector('#navApps').click()");
-    await browser.evaluate("document.querySelector('#appGrid .card [data-act=\"del\"]').click()");
+    const appId = await browser.evaluate(`(() => {
+      const button = document.querySelector('#appGrid .card [data-act="del"]');
+      const id = button.closest('.card').dataset.id;
+      STATE.apps.find(app => app.id === id).allow_proxy_children = true;
+      button.click();
+      return id;
+    })()`);
     await browser.waitFor("document.querySelector('#confirm').hidden === false");
+    state.apps.find((app) => app.id === appId).allow_proxy_children = false;
     assert.equal(await browser.evaluate("document.querySelector('#confirmTitle').textContent"), '移除应用');
     await browser.evaluate("document.querySelector('#confirmOk').click()");
     await browser.waitFor("document.querySelectorAll('#appGrid .card').length === 1");
@@ -2128,9 +2198,10 @@ test('DroidBridge dashboard live chain, search, routing feed and undo', { timeou
     assert.equal(await browser.evaluate("document.querySelector('#toast button').textContent"), '撤销');
     await browser.evaluate("document.querySelector('#toast button').click()");
     await browser.waitFor("document.querySelectorAll('#appGrid .card').length === 2");
+    assert.equal(requests.findLast((r) => r.path === '/api/app/add').body.allow_proxy_children, false);
   });
 
-  await t.test('editor only edits application launch settings and escape closes it', async () => {
+  await t.test('editor saves per-application child proxy permission and escape closes it', async () => {
     await browser.evaluate("document.querySelector('#btnAdd').click()");
     await browser.waitFor("document.querySelector('#editor').hidden === false");
     const editor = await browser.evaluate(`(() => ({
@@ -2138,9 +2209,20 @@ test('DroidBridge dashboard live chain, search, routing feed and undo', { timeou
       fields: [...document.querySelectorAll('#editor input, #editor select')].map((el) => el.id),
     }))()`);
     assert.equal(editor.hasAppBypass, false);
-    assert.deepEqual(editor.fields, ['fName', 'fExe', 'fArgs', 'fKind', 'fNote']);
+    assert.deepEqual(editor.fields, ['fName', 'fExe', 'fArgs', 'fKind', 'fAllowProxyChildren', 'fNote']);
+    assert.equal(await browser.evaluate("document.querySelector('#fAllowProxyChildren').checked"), false);
     await browser.evaluate("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))");
     assert.equal(await browser.evaluate("document.querySelector('#editor').hidden"), true);
+
+    const openExisting = "document.querySelector('#appGrid .card [data-act=\"edit\"]').click()";
+    await browser.evaluate(openExisting);
+    await browser.waitFor("document.querySelector('#editor').hidden === false");
+    await browser.evaluate("document.querySelector('#fAllowProxyChildren').click(); document.querySelector('#btnSave').click()");
+    await browser.waitFor("document.querySelector('#editor').hidden === true");
+    assert.equal(requests.findLast((r) => r.path === '/api/app/update').body.allow_proxy_children, true);
+    await browser.evaluate(openExisting);
+    assert.equal(await browser.evaluate("document.querySelector('#fAllowProxyChildren').checked"), true);
+    await browser.evaluate("document.querySelector('#btnCancel').click()");
   });
 
   await t.test('mobile layout has no horizontal overflow across views', async () => {

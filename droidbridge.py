@@ -633,7 +633,7 @@ def quick_add_rule(cfg: dict, host: str, action: str, kind: str = "") -> dict:
     }
 
 
-def _record_proxy_event(host, action, ok=True, error="", rule=""):
+def _record_proxy_event(host, action, ok=True, error="", rule="", *, client: conn_tracker.TcpProcessOwner | None = None):
     event = {
         "time": time.strftime("%H:%M:%S"),
         "host": _normalize_target_host(host),
@@ -644,6 +644,8 @@ def _record_proxy_event(host, action, ok=True, error="", rule=""):
         event["error"] = str(error)
     if rule:
         event["rule"] = str(rule)
+    if client is not None:
+        event.update(pid=client.pid, process=client.name or Path(client.path).name, process_path=client.path)
     with _proxy_events_lock:
         _proxy_events.insert(0, event)
         del _proxy_events[MAX_PROXY_EVENTS:]
@@ -658,6 +660,14 @@ def clear_proxy_events() -> int:
 
 def expand(path: str) -> str:
     return os.path.expandvars(os.path.expanduser((path or "").strip().strip('"')))
+
+
+def _matches_app_path(process_path, paths):
+    if not process_path:
+        return False
+    path = os.path.realpath(process_path)
+    # Resolve links at connection time and preserve the filesystem's actual casing.
+    return path in paths or any(os.path.realpath(exe) == path for exe in paths)
 
 
 # ---------------------------------------------------------------- probing ----
@@ -1504,6 +1514,8 @@ def make_state():
             "firefox_profile_dir": str(ff_dir) if ff_dir is not None else "",
             "firefox_profile_exists": bool(ff_dir and ff_dir.is_dir()),
         })
+    with _proxy_events_lock:
+        proxy_events = list(_proxy_events)
     return {
         "proxy": p,
         "adb_path": str(cfg.get("adb_path") or ""),
@@ -1514,7 +1526,7 @@ def make_state():
         "router_listen": "%s:%s" % (p.get("listen_host", "127.0.0.1"), p.get("listen_port", 10086)),
         "routing_rules_file": str(route_table.source) if route_table else "",
         "routing_rules_error": "; ".join(x for x in [route_table.error if route_table else "", _proxy_error] if x),
-        "proxy_events": list(_proxy_events),
+        "proxy_events": proxy_events,
         "active_connections": _conn_registry.count(),
         "proxy_online": online,
         "proxy_latency_ms": latency,
@@ -2078,6 +2090,23 @@ class ProxyHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     rbufsize = 0
 
+    def handle(self):
+        host, port = self.connection.getsockname()[:2]
+        client = _conn_registry.resolve_client_process(self.client_address, port, server_host=host)
+        ancestors = self.server.authorized_ancestors(client)
+        if ancestors is None:
+            if client.pid != os.getpid():
+                if client.pid <= 0:
+                    reason = "无法识别客户端进程"
+                elif not client.path:
+                    reason = "无法获取客户端进程路径"
+                else:
+                    reason = "进程没有网关访问权限"
+                _record_proxy_event("", "REJECT", ok=False, error=reason, client=client)
+            return
+        self.owner_info = (client.pid, client.name, client.path, ancestors)
+        super().handle()
+
     def log_message(self, fmt, *args):
         pass
 
@@ -2154,7 +2183,6 @@ class ProxyHandler(BaseHTTPRequestHandler):
         response_started = False
         upstream = None
         initial = b""
-        owner_info = _conn_registry.resolve_owner(self.client_address, self.server.server_address[1])
         try:
             table = self._table()
             if table is None:
@@ -2188,7 +2216,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 server_port=self.server.server_address[1],
                 left_sock=self.connection,
                 right_sock=upstream,
-                owner_info=owner_info,
+                owner_info=self.owner_info,
             )
             try:
                 _relay_sockets(self.connection, upstream, initial, conn=conn)
@@ -2319,7 +2347,6 @@ class ProxyHandler(BaseHTTPRequestHandler):
         rule = ""
         response_started = False
         conn = None
-        owner_info = _conn_registry.resolve_owner(self.client_address, self.server.server_address[1])
         try:
             table = self._table()
             if table is None:
@@ -2344,7 +2371,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 server_port=self.server.server_address[1],
                 left_sock=self.connection,
                 right_sock=upstream,
-                owner_info=owner_info,
+                owner_info=self.owner_info,
             )
             try:
                 upstream.sendall(request)
@@ -2390,31 +2417,64 @@ class ProxyServer(ThreadingHTTPServer):
     daemon_threads = True
 
     def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True):
-        self._route_lock = threading.Lock()
         self._cfg_cache_key = None
         self._cfg_cache = None
+        self._registered_app_paths = frozenset()
+        self._inheriting_app_paths = frozenset()
         self._route_cache_key = None
         self._route_cache_table = None
         super().__init__(server_address, RequestHandlerClass, bind_and_activate)
 
     def invalidate_route_cache(self):
-        with self._route_lock:
+        with _config_lock:
             self._cfg_cache_key = None
             self._cfg_cache = None
+            self._registered_app_paths = frozenset()
+            self._inheriting_app_paths = frozenset()
             self._route_cache_key = None
             self._route_cache_table = None
 
-    def route_table(self):
-        cfg_path = CONFIG_PATH
-        cfg_key = (str(cfg_path), _file_sig(cfg_path))
-        with self._route_lock:
-            if cfg_key == self._cfg_cache_key and self._cfg_cache is not None:
-                cfg = self._cfg_cache
-            else:
-                cfg = load_config()
-                self._cfg_cache_key = (str(cfg_path), _file_sig(cfg_path))
-                self._cfg_cache = cfg
+    def _cached_config(self):
+        # Both readers hold _config_lock, which also protects saves and invalidation.
+        cfg_key = (str(CONFIG_PATH), _file_sig(CONFIG_PATH))
+        if cfg_key != self._cfg_cache_key:
+            cfg = load_config()
+            paths = set()
+            inheriting_paths = set()
+            for app in cfg["apps"]:
+                exe = app.get("exe")
+                if isinstance(exe, str) and (path := expand(exe)):
+                    path = os.path.abspath(path)
+                    paths.add(path)
+                    if app.get("allow_proxy_children") is True:
+                        inheriting_paths.add(path)
+            self._registered_app_paths = frozenset(paths)
+            self._inheriting_app_paths = frozenset(inheriting_paths)
+            self._cfg_cache = cfg
+            self._cfg_cache_key = cfg_key
+        return self._cfg_cache
 
+    def authorized_ancestors(self, client: conn_tracker.TcpProcessOwner) -> list[dict] | None:
+        if client.pid <= 0 or not client.path:
+            return None
+        try:
+            with _config_lock:
+                self._cached_config()
+                registered_paths = self._registered_app_paths
+                inheriting_paths = self._inheriting_app_paths
+            if _matches_app_path(client.path, registered_paths):
+                return _conn_registry.resolve_client_ancestors(client)
+            if inheriting_paths:
+                ancestors = _conn_registry.resolve_client_ancestors(client, verify=True)
+                if any(_matches_app_path(parent["process_path"], inheriting_paths) for parent in ancestors):
+                    return ancestors
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+        return None
+
+    def route_table(self):
+        with _config_lock:
+            cfg = self._cached_config()
             r_path = rules_path(cfg)
             p = cfg.get("proxy", {})
             rt_key = (
@@ -3384,11 +3444,12 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path in ("/api/app/add", "/api/app/update"):
+            from_rejection = path == "/api/app/add" and body.get("from_rejection") is True
             kind_val = body.get("kind") or "auto"
             if kind_val not in ("auto", "electron", "firefox", "generic"):
                 kind_val = "auto"
             item = {
-                "id": body.get("id") or ("app_%d" % int(time.time() * 1000)),
+                "id": body.get("id") or ("app_%d" % time.time_ns()),
                 "name": str(body.get("name") or "").strip() or "未命名应用",
                 "exe": str(body.get("exe") or "").strip(),
                 "args": str(body.get("args") or "").strip(),
@@ -3398,6 +3459,13 @@ class Handler(BaseHTTPRequestHandler):
             if not item["exe"]:
                 self.send_json({"ok": False, "error": "可执行文件路径不能为空"}, 400)
                 return
+            if "allow_proxy_children" in body:
+                allowed = body["allow_proxy_children"]
+                if not isinstance(allowed, bool):
+                    self.send_json({"ok": False, "error": "子进程网关权限必须为布尔值"}, 400)
+                    return
+                item["allow_proxy_children"] = allowed
+            already_registered = False
             with _config_lock:
                 cfg = load_config()
                 if path == "/api/app/update":
@@ -3407,19 +3475,29 @@ class Handler(BaseHTTPRequestHandler):
                         return
                     target.update(item)
                 else:
-                    cfg["apps"].append(item)
-                save_config(cfg)
-            self.send_json({"ok": True, "state": make_state()})
+                    if from_rejection:
+                        exe = expand(item["exe"])
+                        if not os.path.isabs(exe) or not os.path.isfile(exe):
+                            self.send_json({"ok": False, "error": "可执行文件不存在或路径无效"}, 400)
+                            return
+                        registered_paths = [expand(app["exe"]) for app in cfg["apps"] if app.get("exe")]
+                        already_registered = _matches_app_path(exe, registered_paths)
+                    if not already_registered:
+                        cfg["apps"].append(item)
+                if not already_registered:
+                    save_config(cfg)
+            self.send_json({"ok": True, "already_registered": already_registered, "state": make_state()})
             return
 
         if path == "/api/app/delete":
             with _config_lock:
                 cfg = load_config()
+                deleted_app = find_app(cfg, body.get("id"))
                 before = len(cfg["apps"])
                 cfg["apps"] = [a for a in cfg["apps"] if a["id"] != body.get("id")]
                 save_config(cfg)
                 removed = before - len(cfg["apps"])
-            self.send_json({"ok": True, "removed": removed, "state": make_state()})
+            self.send_json({"ok": True, "removed": removed, "deleted_app": deleted_app, "state": make_state()})
             return
 
         if path == "/api/app/firefox/sync":

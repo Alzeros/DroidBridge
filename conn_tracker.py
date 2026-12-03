@@ -12,13 +12,19 @@ import time
 from collections import deque
 from ctypes import wintypes
 from pathlib import Path
-from typing import Callable
+from typing import Callable, NamedTuple
 
 AF_INET = 2
 AF_INET6 = 23
 TCP_TABLE_OWNER_PID_ALL = 5
+TCP_TABLE_OWNER_MODULE_CONNECTIONS = 7
+_TCP_OPEN_STATES = {5, 6, 7, 8}  # ESTABLISHED, FIN_WAIT_1, FIN_WAIT_2, CLOSE_WAIT
+_TCP4_OWNER_ROW = struct.Struct("<I4sI4sII")
+_TCP6_OWNER_ROW = struct.Struct("<16sII16sIIII")
+_TCP_OWNER_MODULE_FIELDS = struct.Struct("<Q128x")  # Bind FILETIME and 16 module slots
 ERROR_INSUFFICIENT_BUFFER = 122
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+STILL_ACTIVE = 259
 TH32CS_SNAPPROCESS = 0x00000002
 INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 
@@ -31,6 +37,13 @@ _PID_CACHE_TTL = 10.0
 _PID_CACHE_MAX = 256
 _TREE_CACHE_TTL = 2.0
 _ANCESTOR_MAX_DEPTH = 12
+
+
+class TcpProcessOwner(NamedTuple):
+    pid: int = 0
+    name: str = ""
+    path: str = ""
+    created_at: int = 0
 
 
 class _FILETIME(ctypes.Structure):
@@ -85,6 +98,8 @@ if os.name == "nt":
         ctypes.POINTER(_FILETIME),
     ]
     _kernel32.GetProcessTimes.restype = wintypes.BOOL
+    _kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    _kernel32.GetExitCodeProcess.restype = wintypes.BOOL
     _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     _kernel32.CloseHandle.restype = wintypes.BOOL
     _kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
@@ -147,15 +162,16 @@ def _lookup_pid_name_toolhelp(target_pid: int) -> str:
     return info[1] if info else ""
 
 
-def _resolve_pid_meta(pid: int) -> tuple[str, str, int]:
+def _resolve_pid_meta(pid: int, *, use_cache: bool = True, require_running: bool = False) -> tuple[str, str, int]:
     """Return (process_name, full_path, creation_time_100ns) for a Windows PID."""
     if os.name != "nt" or _kernel32 is None or pid <= 0:
         return "", "", 0
     now = time.monotonic()
-    with _pid_cache_lock:
-        cached = _pid_cache.get(pid)
-        if cached and now - cached[0] < _PID_CACHE_TTL:
-            return cached[1], cached[2], cached[3]
+    if use_cache and not require_running:
+        with _pid_cache_lock:
+            cached = _pid_cache.get(pid)
+            if cached and now - cached[0] < _PID_CACHE_TTL:
+                return cached[1], cached[2], cached[3]
 
     full_path = ""
     proc_name = ""
@@ -171,6 +187,10 @@ def _resolve_pid_meta(pid: int) -> tuple[str, str, int]:
             ct, et, kt, ut = _FILETIME(), _FILETIME(), _FILETIME(), _FILETIME()
             if _kernel32.GetProcessTimes(handle, ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut)):
                 creation_time = (int(ct.dwHighDateTime) << 32) | int(ct.dwLowDateTime)
+            if require_running:
+                exit_code = wintypes.DWORD()
+                if not _kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)) or exit_code.value != STILL_ACTIVE:
+                    return "", "", 0
         finally:
             _kernel32.CloseHandle(handle)
     if not proc_name:
@@ -183,30 +203,31 @@ def _resolve_pid_meta(pid: int) -> tuple[str, str, int]:
     return proc_name, full_path, creation_time
 
 
-def _resolve_pid_info(pid: int) -> tuple[str, str]:
-    """Return (process_name, full_path) for a Windows PID, with short TTL caching."""
-    proc_name, full_path, _ctime = _resolve_pid_meta(pid)
-    return proc_name, full_path
-
-
 def resolve_process_ancestors(
     pid: int,
-    max_depth: int = _ANCESTOR_MAX_DEPTH,
+    max_depth: int | None = None,
     *,
+    expected_creation: int | None = None,
     _tree_provider: Callable[[bool], dict[int, tuple[int, str]]] | None = None,
     _meta_provider: Callable[[int], tuple[str, str, int]] | None = None,
 ) -> list[dict]:
     """Walk parent PIDs upward (nearest parent first), guarding cycles and PID reuse."""
-    if pid <= 0 or max_depth <= 0:
+    if pid <= 0 or (max_depth is not None and max_depth <= 0):
         return []
-    use_cache = _tree_provider is None and _meta_provider is None
-    if use_cache and (os.name != "nt" or _kernel32 is None):
+    native_lookup = _tree_provider is None and _meta_provider is None
+    if native_lookup and (os.name != "nt" or _kernel32 is None):
         return []
 
+    verified = expected_creation is not None
+    use_cache = native_lookup and not verified
     get_tree = _tree_provider or _snapshot_process_tree
-    get_meta = _meta_provider or _resolve_pid_meta
+    get_meta = _meta_provider or (lambda process_id: _resolve_pid_meta(process_id, require_running=verified))
 
-    _, _, self_ctime = get_meta(pid)
+    # Check the socket owner's generation after taking the fresh tree snapshot.
+    tree = get_tree(True) if verified else {}
+    _, self_path, self_ctime = get_meta(pid)
+    if verified and (not self_path or self_ctime <= 0 or self_ctime != expected_creation):
+        return []
     now = time.monotonic()
     cache_key = (pid, self_ctime)
     if use_cache:
@@ -215,9 +236,12 @@ def resolve_process_ancestors(
             if cached and now - cached[0] < _PID_CACHE_TTL:
                 return [dict(item) for item in cached[1]]
 
-    tree = get_tree(False)
-    if pid not in tree:
-        tree = get_tree(True)
+    if not verified:
+        tree = get_tree(False)
+        if pid not in tree:
+            tree = get_tree(True)
+    if max_depth is None:
+        max_depth = len(tree) if verified else _ANCESTOR_MAX_DEPTH
 
     ancestors: list[dict] = []
     visited = {pid}
@@ -232,6 +256,8 @@ def resolve_process_ancestors(
             break
         visited.add(ppid)
         p_name, p_path, p_ctime = get_meta(ppid)
+        if verified and (ppid not in tree or not p_path or p_ctime <= 0):
+            break
         if not p_name:
             parent_node = tree.get(ppid)
             if parent_node:
@@ -257,18 +283,18 @@ def resolve_process_ancestors(
     return ancestors
 
 
-def _query_tcp_table_bytes(af: int) -> bytes | None:
+def _query_tcp_table_bytes(af: int, table_class: int = TCP_TABLE_OWNER_PID_ALL) -> bytes | None:
     if _iphlpapi is None:
         return None
     size = wintypes.DWORD(0)
-    res = _iphlpapi.GetExtendedTcpTable(None, ctypes.byref(size), False, af, TCP_TABLE_OWNER_PID_ALL, 0)
+    res = _iphlpapi.GetExtendedTcpTable(None, ctypes.byref(size), False, af, table_class, 0)
     if res != ERROR_INSUFFICIENT_BUFFER and res != 0:
         return None
     for _ in range(3):
         alloc = max(int(size.value) + 4096, 4096)
         buf = ctypes.create_string_buffer(alloc)
         size = wintypes.DWORD(alloc)
-        res = _iphlpapi.GetExtendedTcpTable(buf, ctypes.byref(size), False, af, TCP_TABLE_OWNER_PID_ALL, 0)
+        res = _iphlpapi.GetExtendedTcpTable(buf, ctypes.byref(size), False, af, table_class, 0)
         if res == 0:
             return buf.raw[: int(size.value)]
         if res != ERROR_INSUFFICIENT_BUFFER:
@@ -276,80 +302,77 @@ def _query_tcp_table_bytes(af: int) -> bytes | None:
     return None
 
 
+def resolve_local_tcp_process(
+    client_addr: tuple | None,
+    server_port: int,
+    exclude_pid: int | None = None,
+    *,
+    server_host: str | None = None,
+) -> TcpProcessOwner:
+    """Identify the local process owning a TCP client socket connected to server_port.
+
+    Passing server_host also verifies the endpoint and the owning process generation.
+    The result includes the owning process's creation time for ancestry checks.
+    """
+    if os.name != "nt" or _iphlpapi is None or not client_addr or len(client_addr) < 2:
+        return TcpProcessOwner()
+    client_ip = str(client_addr[0] or "")
+    ipv6 = ":" in client_ip
+    strict = server_host is not None
+    family = socket.AF_INET6 if ipv6 else socket.AF_INET
+    try:
+        client_port = int(client_addr[1])
+        srv_port = int(server_port)
+        client_ip_bytes = socket.inet_pton(family, client_ip.split("%", 1)[0])
+        server_ip_bytes = socket.inet_pton(family, server_host.split("%", 1)[0]) if strict else None
+    except (TypeError, ValueError, OSError):
+        return TcpProcessOwner()
+
+    owner_table = TCP_TABLE_OWNER_MODULE_CONNECTIONS if strict else TCP_TABLE_OWNER_PID_ALL
+    raw = _query_tcp_table_bytes(AF_INET6 if ipv6 else AF_INET, owner_table)
+    if not raw or len(raw) < 4:
+        return TcpProcessOwner()
+    count = struct.unpack_from("<I", raw, 0)[0]
+    row = _TCP6_OWNER_ROW if ipv6 else _TCP4_OWNER_ROW
+    row_size = row.size + (_TCP_OWNER_MODULE_FIELDS.size if strict else 0)
+    expected_endpoint = (client_ip_bytes, client_port, srv_port)
+    # The module rows contain a 64-bit timestamp and begin on an 8-byte boundary.
+    offset = 8 if strict else 4
+    for _ in range(count):
+        if offset + row_size > len(raw):
+            break
+        if ipv6:
+            (
+                local_ip, _local_scope, local_port,
+                remote_ip, _remote_scope, remote_port,
+                state, pid,
+            ) = row.unpack_from(raw, offset)
+        else:
+            state, local_ip, local_port, remote_ip, remote_port, pid = row.unpack_from(raw, offset)
+        tail_offset = offset + row.size
+        offset += row_size
+        endpoint = (local_ip, socket.ntohs(local_port & 0xFFFF), socket.ntohs(remote_port & 0xFFFF))
+        if endpoint != expected_endpoint or pid == 0 or pid == exclude_pid:
+            continue
+        if strict and (remote_ip != server_ip_bytes or state not in _TCP_OPEN_STATES):
+            continue
+        name, path, process_created = _resolve_pid_meta(pid, use_cache=not strict)
+        if strict:
+            (socket_bound,) = _TCP_OWNER_MODULE_FIELDS.unpack_from(raw, tail_offset)
+            if not 0 < process_created <= socket_bound:
+                break
+        return TcpProcessOwner(pid, name, path, process_created)
+    return TcpProcessOwner()
+
+
 def resolve_local_tcp_owner(
     client_addr: tuple | None,
     server_port: int,
     exclude_pid: int | None = None,
+    *,
+    server_host: str | None = None,
 ) -> tuple[int, str, str]:
-    """Identify the local process owning a TCP client socket connected to server_port.
-
-    Returns (pid, process_name, exe_path); returns (0, '', '') when unavailable.
-    """
-    if os.name != "nt" or _iphlpapi is None or not client_addr or len(client_addr) < 2:
-        return 0, "", ""
-    client_ip = str(client_addr[0] or "")
-    try:
-        client_port = int(client_addr[1])
-        srv_port = int(server_port)
-    except (TypeError, ValueError):
-        return 0, "", ""
-
-    pid = 0
-    if ":" in client_ip:
-        try:
-            target_ip = socket.inet_pton(socket.AF_INET6, client_ip.split("%", 1)[0])
-        except OSError:
-            return 0, "", ""
-        raw = _query_tcp_table_bytes(AF_INET6)
-        if not raw or len(raw) < 4:
-            return 0, "", ""
-        count = struct.unpack_from("<I", raw, 0)[0]
-        row_size = 56
-        offset = 4
-        for _ in range(count):
-            if offset + row_size > len(raw):
-                break
-            loc_addr, _loc_scope, loc_port_raw, _rem_addr, _rem_scope, rem_port_raw, _state, owning_pid = (
-                struct.unpack_from("<16sII16sIIII", raw, offset)
-            )
-            offset += row_size
-            loc_port = socket.ntohs(loc_port_raw & 0xFFFF)
-            rem_port = socket.ntohs(rem_port_raw & 0xFFFF)
-            if loc_port == client_port and rem_port == srv_port and loc_addr == target_ip:
-                if exclude_pid and owning_pid == exclude_pid:
-                    continue
-                pid = int(owning_pid)
-                break
-    else:
-        try:
-            target_ip_int = struct.unpack("<I", socket.inet_aton(client_ip))[0]
-        except OSError:
-            return 0, "", ""
-        raw = _query_tcp_table_bytes(AF_INET)
-        if not raw or len(raw) < 4:
-            return 0, "", ""
-        count = struct.unpack_from("<I", raw, 0)[0]
-        row_size = 24
-        offset = 4
-        for _ in range(count):
-            if offset + row_size > len(raw):
-                break
-            _state, loc_addr, loc_port_raw, _rem_addr, rem_port_raw, owning_pid = (
-                struct.unpack_from("<IIIIII", raw, offset)
-            )
-            offset += row_size
-            loc_port = socket.ntohs(loc_port_raw & 0xFFFF)
-            rem_port = socket.ntohs(rem_port_raw & 0xFFFF)
-            if loc_port == client_port and rem_port == srv_port and loc_addr == target_ip_int:
-                if exclude_pid and owning_pid == exclude_pid:
-                    continue
-                pid = int(owning_pid)
-                break
-
-    if pid <= 0:
-        return 0, "", ""
-    proc_name, exe_path = _resolve_pid_info(pid)
-    return pid, proc_name, exe_path
+    return resolve_local_tcp_process(client_addr, server_port, exclude_pid, server_host=server_host)[:3]
 
 
 def _format_target(host: str, port: int) -> str:
@@ -597,12 +620,12 @@ class ConnectionRegistry:
 
     def __init__(
         self,
-        owner_resolver: Callable[[tuple | None, int], tuple[int, str, str]] | None = None,
-        ancestor_resolver: Callable[[int], list[dict]] | None = None,
+        owner_resolver: Callable[..., tuple[int, str, str] | TcpProcessOwner] | None = None,
+        ancestor_resolver: Callable[..., list[dict]] | None = None,
     ):
-        self._owner_resolver = owner_resolver or resolve_local_tcp_owner
+        self._owner_resolver = owner_resolver or resolve_local_tcp_process
         if ancestor_resolver is not None:
-            self._ancestor_resolver: Callable[[int], list[dict]] | None = ancestor_resolver
+            self._ancestor_resolver: Callable[..., list[dict]] | None = ancestor_resolver
         elif owner_resolver is None:
             self._ancestor_resolver = resolve_process_ancestors
         else:
@@ -631,23 +654,44 @@ class ConnectionRegistry:
                 stat.last_seen_at = now_wall
                 stat.last_seen_time = time.strftime("%H:%M:%S", time.localtime(now_wall))
 
+    def resolve_client_process(
+        self,
+        client_addr: tuple | None,
+        server_port: int,
+        *,
+        server_host: str | None = None,
+    ) -> TcpProcessOwner:
+        try:
+            if server_host is None:
+                owner = self._owner_resolver(client_addr, server_port)
+            else:
+                owner = self._owner_resolver(client_addr, server_port, server_host=server_host)
+            if isinstance(owner, TcpProcessOwner):
+                return owner
+            pid, name, path = owner
+            return TcpProcessOwner(int(pid or 0), str(name or ""), str(path or ""))
+        except Exception:
+            return TcpProcessOwner()
+
+    def resolve_client_ancestors(self, owner: TcpProcessOwner, *, verify: bool = False) -> list[dict]:
+        if owner.pid <= 0 or self._ancestor_resolver is None or (verify and owner.created_at <= 0):
+            return []
+        try:
+            if verify:
+                return list(self._ancestor_resolver(owner.pid, expected_creation=owner.created_at) or [])
+            return list(self._ancestor_resolver(owner.pid) or [])
+        except Exception:
+            return []
+
     def resolve_owner(
         self,
         client_addr: tuple | None,
         server_port: int,
+        *,
+        server_host: str | None = None,
     ) -> tuple[int, str, str, list[dict]]:
-        """Resolve (pid, process_name, process_path, ancestors) while client socket is still open."""
-        try:
-            pid, proc_name, proc_path = self._owner_resolver(client_addr, server_port)
-        except Exception:
-            pid, proc_name, proc_path = 0, "", ""
-        ancestors: list[dict] = []
-        if pid > 0 and self._ancestor_resolver is not None:
-            try:
-                ancestors = list(self._ancestor_resolver(pid) or [])
-            except Exception:
-                ancestors = []
-        return int(pid or 0), str(proc_name or ""), str(proc_path or ""), ancestors
+        owner = self.resolve_client_process(client_addr, server_port, server_host=server_host)
+        return owner.pid, owner.name, owner.path, self.resolve_client_ancestors(owner)
 
     def register(
         self,
