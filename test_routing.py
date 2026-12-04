@@ -689,6 +689,7 @@ class SingleRouteInjectionTests(unittest.TestCase):
             "timezone": "Asia/Tokyo",
             "fraudScore": 0,
             "isResidential": False,
+            "isBroadcast": False,
         }
         ippure_payload = json.dumps(secondary_payload).encode("utf-8")
 
@@ -722,6 +723,14 @@ class SingleRouteInjectionTests(unittest.TestCase):
         self.assertEqual(merged["tag_source"], ippure_url)
         self.assertEqual(merged["fraud_score"], 0)
         self.assertIs(merged["is_residential"], False)
+        self.assertIs(merged["is_broadcast"], False)
+
+        for raw, expected in [(True, True), (False, False), ("false", None)]:
+            with self.subTest(broadcast=raw):
+                broadcast_payload = json.dumps({"ip": merged["ip"], "isBroadcast": raw}).encode("utf-8")
+                broadcast_only = query(geo_payload, broadcast_payload)
+                self.assertIs(broadcast_only["is_broadcast"], expected)
+                self.assertEqual(broadcast_only["tag_source"], ippure_url if expected is not None else "")
 
         other_ip = json.dumps({**secondary_payload, "ip": "198.51.100.77"}).encode("utf-8")
         for case, secondary in {"different IP": other_ip, "read error": http.client.IncompleteRead(b"")}.items():
@@ -731,6 +740,7 @@ class SingleRouteInjectionTests(unittest.TestCase):
                 self.assertEqual(primary_only["ip"], "87.86.22.214")
                 self.assertIsNone(primary_only["fraud_score"])
                 self.assertIsNone(primary_only["is_residential"])
+                self.assertIsNone(primary_only["is_broadcast"])
 
         primary_failures = {
             "HTTP error": urllib.error.HTTPError(primary_url, 403, "Forbidden", None, None),
@@ -748,6 +758,7 @@ class SingleRouteInjectionTests(unittest.TestCase):
                 self.assertEqual(ok_ippure["asn"], 11421)
                 self.assertEqual(ok_ippure["fraud_score"], 0)
                 self.assertIs(ok_ippure["is_residential"], False)
+                self.assertIs(ok_ippure["is_broadcast"], False)
                 self.assertCountEqual(captured["urls"], [primary_url, ippure_url])
 
         partial = query(b'{"ip":"87.86.22.214","country":"Japan"}', b"<html>error</html>")
@@ -764,6 +775,7 @@ class SingleRouteInjectionTests(unittest.TestCase):
         self.assertEqual(ok_fallback["location"], "")
         self.assertIsNone(ok_fallback["fraud_score"])
         self.assertIsNone(ok_fallback["is_residential"])
+        self.assertIsNone(ok_fallback["is_broadcast"])
         self.assertCountEqual(captured["urls"][:-1], [primary_url, ippure_url])
         self.assertEqual(captured["urls"][-1], plain_ip_url)
 

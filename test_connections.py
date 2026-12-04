@@ -30,6 +30,117 @@ def _socket_pair():
 
 
 class ConnectionTrackerUnitTests(unittest.TestCase):
+    def test_finished_connections_keep_recent_and_largest_transfers(self):
+        with (
+            patch.object(conn_tracker, "_HISTORY_RECENT_MAX", 2),
+            patch.object(conn_tracker, "_HISTORY_LARGEST_MAX", 1),
+        ):
+            reg = conn_tracker.ConnectionRegistry()
+
+            def finish(host, tx, rx, process="worker.exe"):
+                conn = reg.register(
+                    host=host, port=443, protocol="HTTPS", action="PROXY", rule="MATCH,PROXY",
+                    client_addr=("127.0.0.1", 50001), server_port=10086, left_sock=None, right_sock=None,
+                    owner_info=(1672, process, rf"C:\Apps\{process}", [
+                        {"pid": 100, "process": "parent.exe", "process_path": r"C:\Apps\parent.exe"},
+                    ]),
+                )
+                conn.add_tx(tx)
+                conn.add_rx(rx)
+                reg.unregister(conn.id)
+                reg.unregister(conn.id)
+
+            finish("upload.example.test", 321 * 1024 * 1024, 32)
+            finish("download.example.test", 8, 64 * 1024 * 1024)
+            finish("too-old.example.test", 6, 8)
+            finish("other-app.example.test", 512 * 1024 * 1024, 512 * 1024 * 1024, process="other.exe")
+            finish("recent.example.test", 4, 64)
+            finish("latest.example.test", 80, 2)
+            finish("empty.example.test", 0, 0)
+
+        self.assertEqual(reg.snapshot()["total"], 0)
+        history = reg.history_snapshot()
+        self.assertEqual(history["total"], 6)
+        self.assertEqual([r["host"] for r in history["connections"]], [
+            "latest.example.test", "recent.example.test", "other-app.example.test",
+            "download.example.test", "upload.example.test",
+        ])
+        upload = history["connections"][-1]
+        self.assertEqual(upload["target"], "upload.example.test:443")
+        self.assertEqual(upload["tx_bytes"], 321 * 1024 * 1024)
+        self.assertEqual(upload["rx_bytes"], 32)
+        self.assertEqual(upload["process"], "worker.exe")
+        self.assertEqual(upload["ancestors"][0]["process"], "parent.exe")
+        self.assertEqual(upload["pid"], 1672)
+        self.assertTrue(upload["ended_time"])
+        self.assertFalse(upload["active"])
+
+    def test_finished_connection_counts_only_new_traffic_after_clear(self):
+        reg = conn_tracker.ConnectionRegistry()
+        conn = reg.register(
+            host="upload.example.test", port=443, protocol="HTTPS", action="PROXY", rule="MATCH,PROXY",
+            client_addr=None, server_port=10086, left_sock=None, right_sock=None,
+            owner_info=(1, "worker.exe", r"C:\Apps\worker.exe", []),
+        )
+        conn.add_tx(512)
+        conn.add_rx(256)
+        reg.reset_stats()
+        self.assertEqual(reg.snapshot()["total_tx"], 512)
+        self.assertEqual(reg.close_one(conn.id), 1)
+        self.assertEqual(reg.close_one(conn.id), 0)
+        conn.add_tx(32)  # Last completed transfer reports its bytes before the relay unwinds.
+        conn.add_rx(16)
+        reg.unregister(conn.id)
+        reg.unregister(conn.id)
+        rows = reg.history_snapshot()["connections"]
+        self.assertEqual([(r["id"], r["tx_bytes"], r["rx_bytes"], r["closed_by_user"]) for r in rows], [
+            (conn.id, 32, 16, True),
+        ])
+        snapshot = reg.snapshot()
+        self.assertEqual(snapshot["cumulative_tx"], 32)
+        self.assertEqual(snapshot["process_stats"][0]["conn_count"], 1)
+        reg.reset_stats()
+        self.assertEqual(reg.history_snapshot()["connections"], [])
+
+    def test_pending_anonymous_close_does_not_decrement_reset_active_count(self):
+        reg = conn_tracker.ConnectionRegistry()
+        args = dict(host="host.test", port=443, protocol="HTTPS", action="PROXY", rule="",
+                    client_addr=None, server_port=10086, left_sock=None, right_sock=None,
+                    owner_info=(0, "", "", []))
+        closing = reg.register(**args)
+        active = reg.register(**args)
+        reg.close_one(closing.id)
+        reg.reset_stats()
+        reg.unregister(closing.id)
+        active.add_tx(10)
+        self.assertEqual(reg.snapshot()["process_stats"][0]["conn_count"], 1)
+
+    def test_failed_upload_keeps_bytes_reported_by_successful_sends(self):
+        import droidbridge
+
+        class InterruptedSocket:
+            def __init__(self):
+                self.calls = 0
+
+            def gettimeout(self):
+                return None
+
+            def send(self, data):
+                self.calls += 1
+                if self.calls == 1:
+                    return 4
+                raise BrokenPipeError("interrupted")
+
+        reg = conn_tracker.ConnectionRegistry()
+        conn = reg.register(
+            host="host.test", port=80, protocol="HTTP", action="PROXY", rule="",
+            client_addr=None, server_port=10086, left_sock=None, right_sock=None, owner_info=(1, "app.exe", "", []),
+        )
+        with self.assertRaises(BrokenPipeError):
+            droidbridge._send_counted(InterruptedSocket(), b"test upload", conn.add_tx)
+        reg.unregister(conn.id)
+        self.assertEqual(reg.history_snapshot()["connections"][0]["tx_bytes"], 4)
+
     def test_registry_tracks_bytes_snapshot_and_closes_sockets(self):
         reg = conn_tracker.ConnectionRegistry(owner_resolver=lambda *_args: (4242, "Mirasim.exe", r"C:\Apps\Mirasim.exe"))
         l1, r1 = _socket_pair()
@@ -363,13 +474,15 @@ class DroidBridgeActiveConnectionsIntegrationTests(unittest.TestCase):
         config_patcher = patch.object(droidbridge, "CONFIG_PATH", config_path)
         config_patcher.start()
         self.addCleanup(config_patcher.stop)
-        if os.name != "nt":
+        if os.name == "nt":
+            registry = conn_tracker.ConnectionRegistry()
+        else:
             registry = conn_tracker.ConnectionRegistry(
                 owner_resolver=lambda *_args, **_kwargs: (os.getpid(), Path(sys.executable).name, sys.executable)
             )
-            registry_patcher = patch.object(droidbridge, "_conn_registry", registry)
-            registry_patcher.start()
-            self.addCleanup(registry_patcher.stop)
+        registry_patcher = patch.object(droidbridge, "_conn_registry", registry)
+        registry_patcher.start()
+        self.addCleanup(registry_patcher.stop)
 
         # Start a local echo server representing a long-lived HTTPS tunnel target
         self.echo_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -485,6 +598,10 @@ class DroidBridgeActiveConnectionsIntegrationTests(unittest.TestCase):
             self._api("/api/connections", token="bad-token")
         self.assertEqual(err_ctx.exception.code, 403)
         err_ctx.exception.close()
+        with self.assertRaises(urllib.error.HTTPError) as err_ctx:
+            self._api("/api/connections/history", token="bad-token")
+        self.assertEqual(err_ctx.exception.code, 403)
+        err_ctx.exception.close()
 
         t1 = self._open_connect_tunnel()
         t2 = self._open_connect_tunnel()
@@ -533,12 +650,28 @@ class DroidBridgeActiveConnectionsIntegrationTests(unittest.TestCase):
             self.assertGreaterEqual(closed_all["cumulative_rx"], len(b"ping-droidbridge") + len(b"hello-2"))
             self.assertTrue(closed_all["process_stats"])
 
+            deadline = time.monotonic() + 6
+            history = {"connections": []}
+            while time.monotonic() < deadline:
+                history = self._api("/api/connections/history")
+                if len(history["connections"]) == 2:
+                    break
+                time.sleep(0.03)
+            ended = history["connections"]
+            self.assertEqual(len(ended), 2)
+            self.assertEqual({r["id"] for r in ended}, {r["id"] for r in res["connections"]})
+            self.assertEqual(sum(r["tx_bytes"] for r in ended), len(b"ping-droidbridge") + len(b"hello-2"))
+            self.assertEqual(sum(r["rx_bytes"] for r in ended), len(b"ping-droidbridge") + len(b"hello-2"))
+            history_url = f"/api/connections/history?revision={history['revision']}"
+            self.assertTrue(self._api(history_url)["unchanged"])
+
             # Reset cumulative stats via API
             reset = self._api("/api/connections/reset-stats", {})
             self.assertTrue(reset["ok"])
             self.assertEqual(reset["cumulative_tx"], 0)
             self.assertEqual(reset["cumulative_rx"], 0)
             self.assertEqual(reset["process_stats"], [])
+            self.assertEqual(self._api(history_url)["connections"], [])
         finally:
             t1.close()
             t2.close()

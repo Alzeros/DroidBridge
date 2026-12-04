@@ -377,6 +377,11 @@
   .exit-ip-val:disabled{cursor:default;color:hsl(var(--muted))}
   .exit-ip-val.bad{color:hsl(var(--red))}
   .exit-ip-tags{margin-top:4px;display:flex;flex-wrap:wrap;gap:var(--space-1)}
+  .exit-ip-tags .badge.risk-pristine{background:hsl(145 50% 91%);color:hsl(var(--green))}
+  .exit-ip-tags .badge.risk-neutral{background:hsl(76 68% 90%);color:hsl(78 57% 24%)}
+  .exit-ip-tags .badge.warn{background:hsl(48 94% 91%);color:hsl(38 82% 26%)}
+  .exit-ip-tags .badge.risk-moderate{background:hsl(25 99% 91%);color:hsl(21 83% 33%)}
+  .exit-ip-tags .badge.broadcast{background:hsl(var(--violet-soft));color:hsl(var(--violet))}
   .exit-ip-details{margin-top:6px;display:grid;gap:3px}
   .exit-ip-row{display:flex;align-items:baseline;justify-content:space-between;gap:var(--space-2);font-size:var(--text-xs)}
   .exit-ip-row span{color:hsl(var(--muted));flex:none;white-space:nowrap}
@@ -485,6 +490,11 @@
   .conn-group-sub{font-size:11.5px;color:hsl(var(--muted));font-family:ui-monospace,Consolas,monospace}
   .conn-group-right{display:flex;align-items:center;gap:8px;flex:none;flex-wrap:wrap}
   .conn-group-bytes{font:11.5px/1.4 ui-monospace,Consolas,"Cascadia Code",monospace;color:hsl(var(--muted));font-variant-numeric:tabular-nums}
+  .conn-history-link{
+    padding:0;border:0;border-radius:4px;background:transparent;text-align:left;
+    text-decoration:underline dotted hsl(var(--subtle));text-underline-offset:3px;
+  }
+  .conn-history-link:hover{color:hsl(var(--primary));text-decoration-style:solid}
   .conn-speed-pill{
     display:inline-flex;align-items:center;padding:1px 7px;border-radius:999px;
     font:600 11px/1.4 ui-monospace,Consolas,"Cascadia Code",monospace;
@@ -539,6 +549,8 @@
   }
   .conn-rule{max-width:175px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .conn-bytes{font-family:ui-monospace,Consolas,"Cascadia Code",monospace;color:hsl(var(--text))}
+  .conn-row.ended .conn-bytes{font-weight:650;font-variant-numeric:tabular-nums;white-space:nowrap}
+  .conn-row.ended .conn-meta{padding-left:0}
   .conn-side{display:inline-flex;align-items:center;gap:6px;flex:none;white-space:nowrap}
   .conn-close-btn{
     border:1px solid hsl(var(--red) / .24);background:hsl(var(--red-soft) / .55);color:hsl(var(--red));
@@ -1007,7 +1019,9 @@
     .events-body{max-height:60vh}
     .conns-body{max-height:60vh;padding:8px 10px 12px}
     .conn-app-select{max-width:100%;width:100%}
+    #connHistorySort{width:auto}
     .conn-group-head{padding:8px 10px}
+    .conn-group-right{max-width:100%}
     .conn-group-body{padding:2px 10px 6px}
     .conn-row{grid-template-columns:1fr;gap:8px}
     .conn-meta{padding-left:0}
@@ -1029,6 +1043,9 @@
   @media (max-width:480px){
     .nav-icon{display:none}
     .nav-item{padding:6px 3px;font-size:11.5px;gap:3px}
+    #viewTraffic .head-right{max-width:100%}
+    #viewTraffic .seg-tabs{flex-wrap:wrap;max-width:100%}
+    #viewTraffic .diagnostic-tab{gap:4px;padding-inline:7px;white-space:nowrap}
   }
   @media (prefers-reduced-motion:reduce){
     *,*::before,*::after{animation:none!important;transition:none!important}
@@ -1201,8 +1218,9 @@
                 <span class="badge proxy" id="exitIpCountryCode" hidden></span>
               </div>
               <div class="exit-ip-tags" id="exitIpTags" hidden>
-                <span class="badge" id="exitIpFraudScore" title="IPPure 风险评分" hidden></span>
+                <span class="badge" id="exitIpFraudScore" hidden></span>
                 <span class="badge" id="exitIpResidential" title="IPPure 住宅 IP 判定" hidden></span>
+                <span class="badge" id="exitIpBroadcast" title="IPPure 原生或广播 IP 判定" hidden></span>
               </div>
               <div class="exit-ip-details" id="exitIpDetails" hidden>
                 <div class="exit-ip-row" id="exitIpLocRow" hidden><span>归属地</span><strong id="exitIpLoc"></strong></div>
@@ -1259,9 +1277,13 @@
     <section class="panel traffic-panel" id="diagnosticsPanel" aria-label="分流与日志列表">
       <section class="conns-panel" id="connsPanel" role="tabpanel" aria-labelledby="tabConnections" hidden>
         <div class="events-bar" id="connsBar">
+          <div class="conn-mode-seg" role="group" aria-label="连接状态">
+            <button class="conn-mode-btn active" id="btnConnViewActive" type="button" data-cview="active" aria-pressed="true">活跃</button>
+            <button class="conn-mode-btn" type="button" data-cview="ended" aria-pressed="false">已结束</button>
+          </div>
           <div class="search event-search">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-            <input id="connSearch" type="search" placeholder="搜索域名、所属进程、PID 或命中规则…" aria-label="搜索活跃连接">
+            <input id="connSearch" type="search" placeholder="搜索域名、所属进程、PID 或命中规则…" aria-label="搜索连接">
             <button class="search-clear" id="btnConnSearchClear" type="button" hidden aria-label="清除连接搜索">×</button>
           </div>
           <select class="conn-app-select" id="connAppFilter" aria-label="按应用筛选连接">
@@ -1281,11 +1303,16 @@
             <span class="conns-summary-traffic" id="connsSummaryTraffic" title="本次运行累计总流量（含已断开连接）">累计 ↑ 0 B · ↓ 0 B</span>
           </div>
           <div class="conns-summary-right">
-            <div class="conn-mode-seg" role="group" aria-label="连接显示方式">
+            <div class="conn-mode-seg" id="connLayoutMode" role="group" aria-label="连接显示方式">
               <button type="button" class="conn-mode-btn active" id="btnConnModeGroup" data-cmode="group" title="按应用分组展示">分组</button>
               <button type="button" class="conn-mode-btn" id="btnConnModeFlat" data-cmode="flat" title="平铺列表展示">平铺</button>
             </div>
-            <button class="btn tiny" id="btnResetConnStats" type="button" title="清零本次运行累计流量（不断开活跃连接）">清零</button>
+            <select class="conn-app-select" id="connHistorySort" aria-label="已结束连接排序" hidden>
+              <option value="tx_bytes">上传量从高到低</option>
+              <option value="rx_bytes">下载量从高到低</option>
+              <option value="ended_at">最近结束</option>
+            </select>
+            <button class="btn tiny" id="btnResetConnStats" type="button" title="清零累计流量和已结束连接明细，保留活跃连接">清零</button>
             <button class="btn tiny" id="btnConnsRefresh" type="button">刷新</button>
             <button class="btn tiny danger" id="btnCloseAllConns" type="button" hidden>全部断开</button>
           </div>
@@ -1763,10 +1790,14 @@ let EVENT_QUERY = '';
 let CONN_FILTER = 'all';
 let CONN_APP_FILTER = 'all';
 let CONN_GROUP_MODE = 'group';
+let CONN_VIEW = 'active';
 let COLLAPSED_CONN_GROUPS = new Set();
 let CONN_QUERY = '';
 let DIAGNOSTIC_TAB = 'events';
 let ACTIVE_CONNS = { connections: [], total: 0, total_tx: 0, total_rx: 0 };
+let ACTIVE_CONNS_LOAD = null;
+let CLOSED_CONNS = null;
+let CLOSED_CONNS_LOAD = null;
 let CONNS_POLL_TIMER = null;
 let LOG_FILTER = 'all';
 let LATENCY_HISTORY = [];
@@ -1920,7 +1951,7 @@ function setActiveView(view){
   }
   syncConnsPolling();
   if(view === 'traffic'){
-    loadConnections();
+    if(DIAGNOSTIC_TAB !== 'connections') loadConnections();
     if(DIAGNOSTIC_TAB === 'rules' && (!RULES_LOADED || !RULES_DIRTY)){
       loadRules(false);
     }
@@ -1948,16 +1979,14 @@ function setActiveView(view){
 /* Traffic subtabs */
 const LOG_COLLAPSE_KEY = 'droidbridge.logCollapsed';
 function syncConnsPolling(){
-  const need = ACTIVE_VIEW === 'traffic' && DIAGNOSTIC_TAB === 'connections';
-  if(need && !CONNS_POLL_TIMER){
-    loadConnections();
-    CONNS_POLL_TIMER = setInterval(() => {
-      if(ACTIVE_VIEW === 'traffic' && DIAGNOSTIC_TAB === 'connections') loadConnections();
-    }, 1500);
-  }else if(!need && CONNS_POLL_TIMER){
+  const inPanel = ACTIVE_VIEW === 'traffic' && DIAGNOSTIC_TAB === 'connections';
+  if(!inPanel){
     clearInterval(CONNS_POLL_TIMER);
     CONNS_POLL_TIMER = null;
+    return;
   }
+  loadCurrentConnections();
+  if(!CONNS_POLL_TIMER) CONNS_POLL_TIMER = setInterval(loadCurrentConnections, 1500);
 }
 function setDiagnosticTab(tab){
   if(!['connections','events','rules','logs'].includes(tab)) tab = 'events';
@@ -1969,7 +1998,6 @@ function setDiagnosticTab(tab){
   $('#diagnosticsPanel').hidden = showRules;
   $('#rulesPane').hidden = !showRules;
   $('#connsPanel').hidden = !showConns;
-  $('#btnCloseAllConns').hidden = !showConns;
   $('#eventsBar').hidden = !showEvents;
   $('#eventsBody').hidden = !showEvents;
   $('#eventChips').hidden = !showEvents;
@@ -1988,6 +2016,7 @@ function setDiagnosticTab(tab){
     if(!RULES_LOADED || !RULES_DIRTY) loadRules(false);
     else syncRulesEditor();
   }
+  if(showConns) renderConnections();
   syncConnsPolling();
 }
 function applyLogCollapse(collapsed){
@@ -2008,12 +2037,23 @@ function renderLogs(){
 }
 
 /* Exit IP */
+// Upper bounds are inclusive, matching IPPure's rating scale.
+const EXIT_IP_RISK_BANDS = [
+  {max: 15, label: '极度纯净', tone: 'risk-pristine'},
+  {max: 25, label: '纯净', tone: 'good'},
+  {max: 40, label: '中性', tone: 'risk-neutral'},
+  {max: 50, label: '轻度风险', tone: 'warn'},
+  {max: 70, label: '中度风险', tone: 'risk-moderate'},
+  {max: 100, label: '极度风险', tone: 'bad'},
+];
+
 function renderExitIp(){
   const valEl = $('#exitIpVal');
   const ccEl = $('#exitIpCountryCode');
   const tagsEl = $('#exitIpTags');
   const scoreTag = $('#exitIpFraudScore');
   const residentialTag = $('#exitIpResidential');
+  const broadcastTag = $('#exitIpBroadcast');
   const detailsEl = $('#exitIpDetails');
   const locRow = $('#exitIpLocRow');
   const locEl = $('#exitIpLoc');
@@ -2082,13 +2122,23 @@ function renderExitIp(){
     ccEl.textContent = cc;
     ccEl.hidden = !cc;
 
-    const hasScore = Number.isFinite(s.fraud_score);
+    const score = s.fraud_score;
+    const risk = Number.isFinite(score) && score >= 0
+      ? EXIT_IP_RISK_BANDS.find(band => score <= band.max)
+      : undefined;
     const hasResidential = typeof s.is_residential === 'boolean';
-    scoreTag.hidden = !hasScore;
-    scoreTag.textContent = hasScore ? `风险分 ${s.fraud_score}` : '';
+    const hasBroadcast = typeof s.is_broadcast === 'boolean';
+    scoreTag.hidden = !risk;
+    scoreTag.textContent = risk ? `风险分 ${score}` : '';
+    scoreTag.className = risk ? `badge ${risk.tone}` : 'badge';
+    scoreTag.title = risk ? `IPPure 风险评分 · ${risk.label}` : '';
     residentialTag.hidden = !hasResidential;
     residentialTag.textContent = hasResidential ? (s.is_residential ? '住宅 IP' : '非住宅 IP') : '';
-    tagsEl.hidden = !hasScore && !hasResidential;
+    residentialTag.className = hasResidential ? `badge ${s.is_residential ? 'good' : 'warn'}` : 'badge';
+    broadcastTag.hidden = !hasBroadcast;
+    broadcastTag.textContent = hasBroadcast ? (s.is_broadcast ? '广播 IP' : '原生 IP') : '';
+    broadcastTag.className = hasBroadcast ? `badge ${s.is_broadcast ? 'broadcast' : 'proxy'}` : 'badge';
+    tagsEl.hidden = !risk && !hasResidential && !hasBroadcast;
 
     const loc = (s.location || '').trim();
     const ispParts = [];
@@ -2508,17 +2558,13 @@ function formatDuration(sec){
   return h > 0 ? `${h}:${pad(m)}:${pad(r)}` : `${pad(m)}:${pad(r)}`;
 }
 function matchAppByProc(apps, procPath, procName){
-  const pPath = String(procPath || '').trim().toLowerCase();
-  const pName = String(procName || '').trim().toLowerCase();
+  const pPath = normalizedAppPath(procPath).toLowerCase();
   if(pPath){
-    const hit = apps.find(a => String(a.resolved_exe || a.exe || '').trim().toLowerCase() === pPath);
-    if(hit) return hit;
+    return apps.find(app => [app.canonical_exe, app.resolved_exe || app.exe]
+      .some(path => normalizedAppPath(path).toLowerCase() === pPath)) || null;
   }
-  if(pName){
-    const hit = apps.find(a => (String(a.resolved_exe || a.exe || '').split(/[\\/]/).pop() || '').toLowerCase() === pName);
-    if(hit) return hit;
-  }
-  return null;
+  const name = String(procName || '').trim().toLowerCase();
+  return name ? apps.find(app => normalizedAppPath(app.resolved_exe || app.exe).split('/').pop().toLowerCase() === name) || null : null;
 }
 function connAttribution(c){
   const apps = (STATE && STATE.apps) || [];
@@ -2576,11 +2622,12 @@ function connMatches(c){
 }
 function renderConnRowHtml(c, showProcPill, attr){
   attr = attr || connAttribution(c);
+  const ended = c.ended_at != null;
   const act = (c.action || '').toUpperCase();
   const cls = act === 'PROXY' ? 'proxy' : act === 'DIRECT' ? 'direct' : 'bad';
   const label = act === 'PROXY' ? '走代理' : act === 'DIRECT' ? '直连' : act;
   const nextAct = act === 'PROXY' ? 'DIRECT' : (act === 'DIRECT' ? 'PROXY' : '');
-  const quickBtn = nextAct && c.host
+  const quickBtn = !ended && nextAct && c.host
     ? `<button class="event-quick-btn" type="button" data-qhost="${esc(c.host)}" data-qact="${nextAct}" title="将 ${esc(c.host)} 设为${nextAct === 'DIRECT' ? '直连' : '走代理'}">${nextAct === 'DIRECT' ? '改直连' : '改代理'}</button>`
     : '';
   const procLabel = c.process || '本机进程';
@@ -2592,35 +2639,37 @@ function renderConnRowHtml(c, showProcPill, attr){
   ].filter(Boolean).join(' · ');
   let procPill = '';
   if(showProcPill){
-    procPill = `<span class="conn-proc${c.process ? '' : ' unknown'}" title="${esc(procTitle)}">${esc(procLabel)}</span>`;
+    const owner = ended && attr.app && attr.title !== procLabel ? `${attr.title} / ${procLabel}` : procLabel;
+    procPill = `<span class="conn-proc${c.process ? '' : ' unknown'}" title="${esc(procTitle)}">${esc(owner)}</span>`;
   }else if(attr.isChild && attr.ownProc){
     procPill = `<span class="conn-proc child" title="${esc(procTitle)}">${esc(attr.ownProc)}</span>`;
   }
   const txBps = Number(c.tx_bps || 0);
   const rxBps = Number(c.rx_bps || 0);
-  const speedMeta = (txBps > 0 || rxBps > 0)
+  const speedMeta = !ended && (txBps > 0 || rxBps > 0)
     ? `<span class="conn-row-speed" title="最近 2 秒实时速率">${formatSpeedPair(txBps, rxBps)}</span>`
     : '';
-  return `<div class="conn-row" data-cid="${esc(c.id)}">
+  const traffic = `<span class="conn-bytes" title="上传量与下载量">↑ ${formatBytes(c.tx_bytes)} · ↓ ${formatBytes(c.rx_bytes)}</span>`;
+  return `<div class="conn-row${ended ? ' ended' : ''}" data-cid="${esc(c.id)}">
     <div class="conn-main">
       <div class="conn-head">
-        <span class="conn-dot${c.active ? ' live' : ''}" title="${c.active ? '最近 3 秒有数据传输' : '连接保持空闲中'}"></span>
+        ${ended ? '' : `<span class="conn-dot${c.active ? ' live' : ''}" title="${c.active ? '最近 3 秒有数据传输' : '连接保持空闲中'}"></span>`}
         <span class="conn-target" title="${esc(c.target)}">${esc(c.target)}</span>
         <span class="conn-proto">${esc(c.protocol || 'TCP')}</span>
         ${procPill}
       </div>
       <div class="conn-meta">
         ${c.rule ? `<span class="conn-rule" title="${esc(c.rule)}">${esc(c.rule)}</span>` : ''}
-        <span>已维持 ${formatDuration(c.duration_s)}</span>
-        <span class="conn-bytes">↑ ${formatBytes(c.tx_bytes)} · ↓ ${formatBytes(c.rx_bytes)}</span>
+        ${ended ? `<span>结束 ${esc(c.ended_time)}</span>` : ''}
+        <span${ended && c.started_time ? ` title="开始 ${esc(c.started_time)}"` : ''}>${ended ? '持续' : '已维持'} ${formatDuration(c.duration_s)}</span>
+        ${ended ? '' : traffic}
         ${speedMeta}
         ${c.pid ? `<span>PID ${esc(c.pid)}</span>` : ''}
       </div>
     </div>
     <div class="conn-side">
       <span class="badge ${cls}">${label}</span>
-      ${quickBtn}
-      <button class="conn-close-btn" type="button" data-cid="${esc(c.id)}" title="立即断开此连接">断开</button>
+      ${ended ? traffic : `${quickBtn}<button class="conn-close-btn" type="button" data-cid="${esc(c.id)}" title="立即断开此连接">断开</button>`}
     </div>
   </div>`;
 }
@@ -2731,12 +2780,28 @@ function renderIdleGroupHtml(st, since){
       </div>
       <div class="conn-group-right">
         ${speedHtml}
-        <span class="conn-group-bytes" title="${esc(cumTitle)}">累计 ↑ ${formatBytes(st.tx)} · ↓ ${formatBytes(st.rx)}</span>
+        <button class="conn-group-bytes conn-history-link" type="button" data-history-app="${esc(st.key)}" title="${esc(cumTitle)} · 查看已结束连接">累计 ↑ ${formatBytes(st.tx)} · ↓ ${formatBytes(st.rx)}</button>
       </div>
     </div>
   </section>`;
 }
 function renderConnections(){
+  const ended = CONN_VIEW === 'ended';
+  document.querySelectorAll('[data-cview]').forEach(btn => {
+    const selected = btn.dataset.cview === CONN_VIEW;
+    btn.classList.toggle('active', selected);
+    btn.setAttribute('aria-pressed', String(selected));
+  });
+  for(const id of ['#connLayoutMode', '#btnResetConnStats', '#btnCloseAllConns', '#connsSummaryDot', '#connsSummarySpeed']){
+    $(id).hidden = ended;
+  }
+  $('#connHistorySort').hidden = !ended;
+  $('#connsSummaryCount').title = '';
+  if(ended){
+    renderClosedConnections();
+    return;
+  }
+
   const list = ACTIVE_CONNS.connections || [];
   const total = list.length;
   const appStats = buildAppCumulativeStats();
@@ -2820,7 +2885,7 @@ function renderConnections(){
       : `自 ${since || '本次启动'} 累计流量（含已断开连接）· 当前活跃连接 ↑ ${formatBytes(ACTIVE_CONNS.total_tx)} · ↓ ${formatBytes(ACTIVE_CONNS.total_rx)}`;
   }
 
-  document.querySelectorAll('.conn-mode-btn').forEach(btn => {
+  document.querySelectorAll('[data-cmode]').forEach(btn => {
     btn.classList.toggle('active', btn.dataset.cmode === CONN_GROUP_MODE);
   });
 
@@ -2830,16 +2895,6 @@ function renderConnections(){
     body.innerHTML = total
       ? `<div class="events-empty">当前筛选下没有活跃连接<br><button class="btn tiny" id="btnClearConnFilters" type="button">清除筛选</button></div>`
       : `<div class="events-empty">当前没有正在维持的连接。从应用台启动应用并保持网页/长连接时，会在这里按应用实时分组显示网速、累计流量与断开入口。</div>`;
-    const clearBtn = $('#btnClearConnFilters');
-    if(clearBtn){
-      clearBtn.onclick = () => {
-        CONN_QUERY = ''; $('#connSearch').value = ''; $('#btnConnSearchClear').hidden = true;
-        CONN_FILTER = 'all'; CONN_APP_FILTER = 'all';
-        $('#connAppFilter').value = 'all';
-        document.querySelectorAll('#connChips .chip').forEach(c => c.classList.toggle('active', c.dataset.cfilter === 'all'));
-        renderConnections();
-      };
-    }
     return;
   }
 
@@ -2919,7 +2974,9 @@ function renderConnections(){
         </button>
         <div class="conn-group-right">
           <span class="conn-speed-pill${gLive ? ' live' : ''}" title="最近 2 秒实时速率">${formatSpeedPair(gTxBps, gRxBps)}</span>
-          <span class="conn-group-bytes" title="${esc(bytesTitle)}">${bytesLabel}</span>
+          ${cum
+            ? `<button class="conn-group-bytes conn-history-link" type="button" data-history-app="${esc(g.key)}" title="${esc(bytesTitle)} · 查看已结束连接">${bytesLabel}</button>`
+            : `<span class="conn-group-bytes" title="${esc(bytesTitle)}">${bytesLabel}</span>`}
           <button type="button" class="conn-close-btn" data-gclose="${esc(g.key)}" data-gtitle="${esc(g.title)}" data-gids="${esc(closeIds)}" title="断开 ${esc(g.title)} 的全部 ${g.items.length} 条连接">断开应用</button>
         </div>
       </div>
@@ -2934,7 +2991,51 @@ function renderConnections(){
   body.innerHTML = activeHtml + idleHtml;
   loadAppIcons(body);
 }
+function renderClosedConnections(){
+  const list = CLOSED_CONNS?.connections || [];
+  const total = CLOSED_CONNS?.total || 0;
+  const sort = $('#connHistorySort').value;
+  syncConnAppFilterOptions(list);
+  const rows = list.filter(connMatches).sort((a, b) => b[sort] - a[sort]);
+  const count = $('#connsSummaryCount');
+  count.textContent = !CLOSED_CONNS || CLOSED_CONNS.error ? '已结束连接'
+    : rows.length === total ? `${total} 条已结束连接` : `显示 ${rows.length} / ${total} 条已结束连接`;
+  if(list.length < total) count.title = `已保留 ${list.length} 条近期及大流量连接`;
+  const tx = rows.reduce((sum, row) => sum + row.tx_bytes, 0);
+  const rx = rows.reduce((sum, row) => sum + row.rx_bytes, 0);
+  const traffic = $('#connsSummaryTraffic');
+  traffic.textContent = `明细 ↑ ${formatBytes(tx)} · ↓ ${formatBytes(rx)}`;
+  traffic.title = '当前列表的上传与下载量';
+
+  const body = $('#connsBody');
+  if(rows.length){
+    body.innerHTML = rows.map(row => renderConnRowHtml(row, true)).join('');
+  }else if(CLOSED_CONNS_LOAD){
+    body.innerHTML = '<div class="events-empty">正在读取已结束连接…</div>';
+  }else if(CLOSED_CONNS?.error){
+    body.innerHTML = '<div class="events-empty">已结束连接读取失败，点击刷新重试。</div>';
+  }else if(list.length){
+    body.innerHTML = '<div class="events-empty">当前筛选下没有已结束连接<br><button class="btn tiny" id="btnClearConnFilters" type="button">清除筛选</button></div>';
+  }else{
+    body.innerHTML = '<div class="events-empty">暂无有流量的已结束连接</div>';
+  }
+}
+function setConnectionView(view){
+  CONN_VIEW = view;
+  $('#connsBody').scrollTop = 0;
+  renderConnections();
+  syncConnsPolling();
+}
+function clearConnFilters(app = 'all'){
+  CONN_QUERY = '';
+  $('#connSearch').value = '';
+  $('#btnConnSearchClear').hidden = true;
+  CONN_FILTER = 'all';
+  CONN_APP_FILTER = app;
+  document.querySelectorAll('#connChips .chip').forEach(chip => chip.classList.toggle('active', chip.dataset.cfilter === 'all'));
+}
 function applyConnsSnapshot(r){
+  ACTIVE_CONNS_LOAD = null;
   ACTIVE_CONNS = {
     connections: r.connections || [],
     total: Number(r.total || 0),
@@ -2955,7 +3056,10 @@ async function resetConnectionStats(){
     const r = await api('/api/connections/reset-stats', {});
     if(!r || !r.ok){ toast((r && r.error) || '清零失败', {type:'err'}); return; }
     applyConnsSnapshot(r);
-    renderConnections();
+    CLOSED_CONNS = null;
+    CLOSED_CONNS_LOAD = null;
+    if(CONN_VIEW === 'ended') loadClosedConnections();
+    else renderConnections();
     toast('已清零本次运行累计流量', {type:'ok'});
     log('已清零本次运行累计流量统计', 'info');
   }catch(e){
@@ -2991,12 +3095,32 @@ async function closeGroupConnections(title, ids){
   }
 }
 async function loadConnections(){
-  try{
-    const r = await api('/api/connections');
-    if(!r || !r.ok) return;
-    applyConnsSnapshot(r);
-    renderConnections();
-  }catch(e){}
+  if(ACTIVE_CONNS_LOAD !== null) return;
+  const request = Symbol();
+  ACTIVE_CONNS_LOAD = request;
+  const snapshot = await api('/api/connections').catch(() => null);
+  if(ACTIVE_CONNS_LOAD !== request) return;
+  ACTIVE_CONNS_LOAD = null;
+  if(!snapshot?.ok) return;
+  applyConnsSnapshot(snapshot);
+  if(CONN_VIEW === 'active') renderConnections();
+}
+async function loadClosedConnections(){
+  if(CLOSED_CONNS_LOAD !== null) return;
+  const request = Symbol();
+  CLOSED_CONNS_LOAD = request;
+  if(!CLOSED_CONNS) renderConnections();
+  const revision = CLOSED_CONNS?.revision;
+  const query = revision == null ? '' : `?revision=${encodeURIComponent(revision)}`;
+  const snapshot = await api(`/api/connections/history${query}`).catch(() => null);
+  if(CLOSED_CONNS_LOAD !== request) return;
+  CLOSED_CONNS_LOAD = null;
+  if(snapshot?.unchanged) return;
+  CLOSED_CONNS = snapshot?.ok ? snapshot : {error: true};
+  if(CONN_VIEW === 'ended') renderConnections();
+}
+function loadCurrentConnections(){
+  return CONN_VIEW === 'ended' ? loadClosedConnections() : loadConnections();
 }
 async function closeConnection(id){
   try{
@@ -3189,7 +3313,7 @@ function render(){
   renderGrid();
   renderPinnedPhoneApps();
   renderEvents();
-  if(typeof STATE.active_connections === 'number' && DIAGNOSTIC_TAB !== 'connections'){
+  if(typeof STATE.active_connections === 'number' && (DIAGNOSTIC_TAB !== 'connections' || CONN_VIEW === 'ended')){
     const el = $('#connsCount');
     if(el){
       el.textContent = String(STATE.active_connections);
@@ -5177,6 +5301,18 @@ $('#btnEventSearchClear').onclick = () => {
 };
 
 $('#connsBody').addEventListener('click', async e => {
+  const historyBtn = e.target.closest('button[data-history-app]');
+  if(historyBtn){
+    clearConnFilters(historyBtn.dataset.historyApp);
+    $('#connHistorySort').value = 'tx_bytes';
+    setConnectionView('ended');
+    return;
+  }
+  if(e.target.closest('#btnClearConnFilters')){
+    clearConnFilters();
+    renderConnections();
+    return;
+  }
   const gToggle = e.target.closest('button.conn-group-toggle[data-gtoggle]');
   if(gToggle){
     const key = gToggle.dataset.gtoggle;
@@ -5217,7 +5353,7 @@ $('#connsBody').addEventListener('click', async e => {
   }
 });
 $('#btnCloseAllConns').onclick = closeAllConnections;
-$('#btnConnsRefresh').onclick = loadConnections;
+$('#btnConnsRefresh').onclick = loadCurrentConnections;
 $('#btnResetConnStats').onclick = resetConnectionStats;
 $('#connAppFilter').onchange = e => {
   CONN_APP_FILTER = e.target.value || 'all';
@@ -5228,7 +5364,11 @@ try{
   const savedConnMode = localStorage.getItem(CONN_MODE_KEY);
   if(savedConnMode === 'group' || savedConnMode === 'flat') CONN_GROUP_MODE = savedConnMode;
 }catch(e){}
-document.querySelectorAll('.conn-mode-btn').forEach(btn => {
+document.querySelectorAll('[data-cview]').forEach(btn => {
+  btn.onclick = () => setConnectionView(btn.dataset.cview);
+});
+$('#connHistorySort').onchange = renderConnections;
+document.querySelectorAll('[data-cmode]').forEach(btn => {
   btn.onclick = () => {
     CONN_GROUP_MODE = btn.dataset.cmode === 'flat' ? 'flat' : 'group';
     try{ localStorage.setItem(CONN_MODE_KEY, CONN_GROUP_MODE); }catch(e){}

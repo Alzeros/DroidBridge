@@ -172,6 +172,21 @@ async function startServer() {
       active: false,
     },
   ];
+  let endedConnections = [
+    {
+      ...activeConnections[1], id: 'c-ended-recent', host: 'recent.example.test', target: 'recent.example.test:443',
+      ended_at: 1796267820, ended_time: '12-03 11:17:00', tx_bytes: 1024, rx_bytes: 2 * 1048576,
+    },
+    {
+      ...activeConnections[1], id: 'c-ended-upload', host: 'upload.example.test', target: 'upload.example.test:443',
+      ended_at: 1796267760, ended_time: '12-03 11:16:00', tx_bytes: 321 * 1048576, rx_bytes: 4096,
+    },
+    {
+      ...activeConnections[2], id: 'c-ended-other', host: 'direct.example.test', target: 'direct.example.test:443',
+      ended_at: 1796267700, ended_time: '12-03 11:15:00', tx_bytes: 2048, rx_bytes: 512,
+    },
+  ];
+  let endedRevision = 1;
   let processStats = [
     {
       process: 'app.exe',
@@ -318,6 +333,15 @@ async function startServer() {
       res.end(JSON.stringify(connSnapshot()));
       return;
     }
+    if (url.pathname === '/api/connections/history') {
+      const revision = url.searchParams.get('revision');
+      requests.push({ path: url.pathname, revision });
+      const snapshot = { ok: true, revision: endedRevision };
+      res.end(JSON.stringify(revision === String(endedRevision)
+        ? { ...snapshot, unchanged: true }
+        : { ...snapshot, connections: endedConnections, total: endedConnections.length }));
+      return;
+    }
     if (url.pathname === '/api/connections/close') {
       let body = '';
       for await (const chunk of req) body += chunk;
@@ -337,6 +361,8 @@ async function startServer() {
     }
     if (url.pathname === '/api/connections/reset-stats') {
       requests.push({ path: url.pathname });
+      endedConnections = [];
+      endedRevision += 1;
       const activeProcs = new Set(activeConnections.map((c) => c.process.toLowerCase()));
       processStats = processStats
         .filter((p) => activeProcs.has(p.process.toLowerCase()))
@@ -594,6 +620,7 @@ async function startServer() {
         timezone: first ? 'Asia/Tokyo' : 'Asia/Singapore',
         fraud_score: first ? 7 : 0,
         is_residential: first,
+        is_broadcast: !first,
         error: '',
         source: first ? 'https://api.ip.sb/geoip' : 'https://my.ippure.com/v1/info',
         tag_source: 'https://my.ippure.com/v1/info',
@@ -1136,7 +1163,8 @@ test('DroidBridge dashboard live chain, search, routing feed and undo', { timeou
     assert.equal(initial.ccHidden, false);
     assert.equal(initial.loc, 'Japan, Tokyo');
     assert.equal(initial.isp, 'HYW · AS11421');
-    assert.deepEqual(initial.tags, ['风险分 7', '住宅 IP']);
+    assert.deepEqual(initial.tags, ['风险分 7', '住宅 IP', '原生 IP']);
+    const nativeColor = await browser.evaluate("getComputedStyle(document.querySelector('#exitIpBroadcast')).backgroundColor");
     assert.match(initial.meta, /api\.ip\.sb/);
     assert.match(initial.meta, /my\.ippure\.com/);
     assert.match(initial.meta, /14:02:15/);
@@ -1159,10 +1187,65 @@ test('DroidBridge dashboard live chain, search, routing feed and undo', { timeou
     assert.equal(refreshed.loc, 'Singapore');
     assert.equal(refreshed.isp, 'Cloudflare · AS13335');
     assert.equal(refreshed.ispLabel, 'ASN 组织');
-    assert.deepEqual(refreshed.tags, ['风险分 0', '非住宅 IP']);
+    assert.deepEqual(refreshed.tags, ['风险分 0', '非住宅 IP', '广播 IP']);
+    const broadcastColor = await browser.evaluate("getComputedStyle(document.querySelector('#exitIpBroadcast')).backgroundColor");
+    assert.notEqual(broadcastColor, nativeColor);
     assert.match(refreshed.meta, /my\.ippure\.com/);
     assert.match(refreshed.meta, /14:02:29/);
     assert.equal(requests.filter((r) => r.path === '/api/exit-ip').length, 2);
+  });
+
+  await t.test('colors IPPure risk bands and renders each available IP tag independently', async () => {
+    const bands = [
+      ['极度纯净', 0, 15],
+      ['纯净', 16, 25],
+      ['中性', 26, 40],
+      ['轻度风险', 41, 50],
+      ['中度风险', 51, 70],
+      ['极度风险', 71, 100],
+    ];
+    const scores = bands.flatMap(([, first, last]) => [first, last]);
+    const rendered = await browser.evaluate(`(() => {
+      const previous = EXIT_IP_STATE;
+      const scoreTag = document.querySelector('#exitIpFraudScore');
+      const residentialTag = document.querySelector('#exitIpResidential');
+      const tags = document.querySelector('#exitIpTags');
+      const render = (score, residential, broadcast = null) => {
+        EXIT_IP_STATE = {...previous, fraud_score: score, is_residential: residential, is_broadcast: broadcast};
+        renderExitIp();
+        return {
+          score: scoreTag.hidden ? null : scoreTag.textContent,
+          level: scoreTag.title.split(' · ')[1],
+          scoreColor: getComputedStyle(scoreTag).backgroundColor,
+          residential: residentialTag.hidden ? null : residentialTag.textContent,
+          residentialColor: getComputedStyle(residentialTag).backgroundColor,
+          broadcast: tags.querySelector('#exitIpBroadcast:not([hidden])')?.textContent ?? null,
+          hidden: tags.hidden,
+        };
+      };
+      try {
+        return {
+          scores: ${JSON.stringify(scores)}.map(score => render(score, true)),
+          nonResidential: render(null, false),
+          nativeOnly: render(null, null, false),
+          missing: render(null, null),
+        };
+      } finally {
+        EXIT_IP_STATE = previous;
+        renderExitIp();
+      }
+    })()`);
+    assert.deepEqual(rendered.scores.map(({score}) => score), scores.map(score => `风险分 ${score}`));
+    assert.deepEqual(rendered.scores.map(({level}) => level), bands.flatMap(([label]) => [label, label]));
+    assert.equal(new Set(rendered.scores.map(({scoreColor}) => scoreColor)).size, bands.length);
+    assert.equal(rendered.scores[0].residential, '住宅 IP');
+    assert.equal(rendered.nonResidential.residential, '非住宅 IP');
+    assert.notEqual(rendered.nonResidential.residentialColor, rendered.scores[0].residentialColor);
+    assert.equal(rendered.nonResidential.score, null);
+    assert.equal(rendered.nativeOnly.broadcast, '原生 IP');
+    assert.equal(rendered.nativeOnly.hidden, false);
+    assert.equal(rendered.missing.broadcast, null);
+    assert.equal(rendered.missing.hidden, true);
   });
 
   await t.test('labels native Chromium browsers without a marker count', async () => {
@@ -1441,6 +1524,84 @@ test('DroidBridge dashboard live chain, search, routing feed and undo', { timeou
     await browser.evaluate(`STATE.proxy_events = ${JSON.stringify(savedEvents)}; renderEvents();`);
   });
 
+  await t.test('opens an app’s ended connections from its cumulative traffic and sorts by upload or download', async () => {
+    await browser.evaluate("document.querySelector('#navTraffic').click(); document.querySelector('#tabConnections').click()");
+    await browser.waitFor("document.querySelector('#connsBody .conn-group[data-gkey=\"app:sample-app\"] .conn-group-bytes')");
+    assert.equal(await browser.evaluate("document.querySelector('[data-history-app=\"app:sample-app\"]')?.tagName"), 'BUTTON');
+    await browser.evaluate(`(() => {
+      const apps = STATE.apps;
+      const other = {id: 'other-agy', name: '同名应用', resolved_exe: 'C:/Other/agy.EXE'};
+      STATE.apps = [...apps, other];
+      try {
+        const owner = connAttribution(ACTIVE_CONNS.connections.find(c => c.id === 'c3'));
+        return owner.key;
+      } finally {
+        STATE.apps = apps;
+      }
+    })()`).then(key => assert.equal(key, 'app:sample-app'));
+    await browser.evaluate("document.querySelector('[data-history-app=\"app:sample-app\"]').click()");
+    await browser.waitFor("document.querySelector('#connsBody .conn-row[data-cid=\"c-ended-upload\"]')");
+    assert.ok(requests.some((r) => r.path === '/api/connections/history'));
+    const view = await browser.evaluate(`(() => {
+      const rows = [...document.querySelectorAll('#connsBody .conn-row')];
+      return {
+        rows: rows.map(row => row.dataset.cid),
+        score: rows[0].querySelector('.conn-bytes').textContent,
+        owner: rows[0].querySelector('.conn-proc').textContent,
+        details: rows[0].querySelector('.conn-meta').textContent,
+        liveSpeed: rows[0].querySelector('.conn-row-speed')?.textContent || '',
+        actions: document.querySelectorAll('#connsBody [data-qhost], #connsBody .conn-close-btn').length,
+        allHidden: document.querySelector('#btnCloseAllConns').hidden,
+        app: document.querySelector('#connAppFilter').value,
+        sort: document.querySelector('#connHistorySort').value,
+      };
+    })()`);
+    assert.deepEqual(view.rows, ['c-ended-upload', 'c-ended-recent']);
+    assert.equal(view.score, '↑ 321.00 MB · ↓ 4.0 KB');
+    assert.match(view.owner, /示例应用.*agy\.EXE/);
+    assert.match(view.details, /12-03 11:16:00/);
+    assert.match(view.details, /PID 13608/);
+    assert.equal(view.liveSpeed, '');
+    assert.equal(view.actions, 0);
+    assert.equal(view.allHidden, true);
+    assert.equal(view.app, 'app:sample-app');
+    assert.equal(view.sort, 'tx_bytes');
+
+    await browser.evaluate(`(() => {
+      const sort = document.querySelector('#connHistorySort');
+      sort.value = 'rx_bytes';
+      sort.dispatchEvent(new Event('change'));
+    })()`);
+    assert.equal(await browser.evaluate("document.querySelector('#connsBody .conn-row').dataset.cid"), 'c-ended-recent');
+    await browser.evaluate(`(() => {
+      const input = document.querySelector('#connSearch');
+      input.value = 'upload.example';
+      input.dispatchEvent(new Event('input'));
+    })()`);
+    assert.deepEqual(await browser.evaluate("[...document.querySelectorAll('#connsBody .conn-row')].map(row => row.dataset.cid)"), ['c-ended-upload']);
+
+    await browser.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+    const contentWidth = await browser.evaluate("document.documentElement.scrollWidth");
+    const historyOverflows = await browser.evaluate("(() => {const list = document.querySelector('#connsBody'); return list.scrollWidth > list.clientWidth;})()");
+    assert.ok(contentWidth <= 390, `history page width: ${contentWidth}px`);
+    assert.equal(historyOverflows, false);
+    await browser.send('Emulation.setDeviceMetricsOverride', { width: 1120, height: 780, deviceScaleFactor: 1, mobile: false });
+
+    const refreshDeadline = Date.now() + 3000;
+    while (!requests.some((r) => r.path === '/api/connections/history' && r.revision === '1') && Date.now() < refreshDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.ok(requests.some((r) => r.path === '/api/connections/history' && r.revision === '1'));
+    await browser.evaluate(`(() => {
+      document.querySelector('#btnConnSearchClear').click();
+      const app = document.querySelector('#connAppFilter');
+      app.value = 'all';
+      app.dispatchEvent(new Event('change'));
+      document.querySelector('#btnConnViewActive').click();
+    })()`);
+    await browser.waitFor("document.querySelectorAll('#connsBody .conn-row').length === 3");
+  });
+
   await t.test('active connections tab merges child processes into parent app group, filters by app/action, toggles flat mode, and supports per-app/single/all disconnect', async () => {
     await browser.evaluate("document.querySelector('#navTraffic').click()");
     await browser.waitFor("document.querySelector('#viewTraffic').hidden === false");
@@ -1573,6 +1734,9 @@ test('DroidBridge dashboard live chain, search, routing feed and undo', { timeou
     assert.ok(requests.some((r) => r.path === '/api/connections/reset-stats'));
     assert.equal(await browser.evaluate("document.querySelector('#connsSummaryTraffic').textContent.trim()"), '累计 ↑ 0 B · ↓ 0 B');
     assert.equal(await browser.evaluate("document.querySelector('#btnResetConnStats').disabled"), true);
+    await browser.evaluate("document.querySelector('[data-cview=\"ended\"]').click()");
+    await browser.waitFor("document.querySelector('#connsBody').textContent.includes('暂无有流量的已结束连接')");
+    await browser.evaluate("document.querySelector('#btnConnViewActive').click()");
 
     // Verify segmented tab buttons never shift horizontally across all 4 traffic center subtabs
     const tabRects = await browser.evaluate(`(() => {

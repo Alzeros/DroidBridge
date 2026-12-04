@@ -4,12 +4,13 @@
 from __future__ import annotations
 
 import ctypes
+import heapq
 import os
 import socket
 import struct
 import threading
 import time
-from collections import deque
+from collections import Counter, OrderedDict, deque
 from ctypes import wintypes
 from pathlib import Path
 from typing import Callable, NamedTuple
@@ -33,6 +34,8 @@ RATE_WINDOW_SECONDS = 2.0
 _RATE_BUCKETS_PER_SEC = 4
 _RATE_WINDOW_BUCKETS = int(RATE_WINDOW_SECONDS * _RATE_BUCKETS_PER_SEC)
 _PROC_STATS_MAX = 256
+_HISTORY_RECENT_MAX = 1000
+_HISTORY_LARGEST_MAX = 100
 _PID_CACHE_TTL = 10.0
 _PID_CACHE_MAX = 256
 _TREE_CACHE_TTL = 2.0
@@ -504,6 +507,9 @@ class ActiveConnection:
         "tx_bytes",
         "rx_bytes",
         "closed_by_user",
+        "counted_in_stats",
+        "_history_tx_base",
+        "_history_rx_base",
         "_rate",
         "_on_bytes",
         "_left",
@@ -527,6 +533,7 @@ class ActiveConnection:
         right_sock: socket.socket | None,
         ancestors: list[dict] | tuple[dict, ...] = (),
         on_bytes: Callable[[int, int, float], None] | None = None,
+        lock=None,
     ):
         now_wall = time.time()
         now_mono = time.monotonic()
@@ -549,33 +556,36 @@ class ActiveConnection:
         self.tx_bytes = 0
         self.rx_bytes = 0
         self.closed_by_user = False
+        self.counted_in_stats = True
+        self._history_tx_base = 0
+        self._history_rx_base = 0
         self._rate = _SlidingRateMeter()
         self._on_bytes = on_bytes
         self._left = left_sock
         self._right = right_sock
-        self._lock = threading.Lock()
+        self._lock = lock if lock is not None else threading.RLock()
 
     def add_tx(self, count: int):
         if count <= 0:
             return
-        now = time.monotonic()
         with self._lock:
+            now = time.monotonic()
             self.tx_bytes += count
             self.last_active_mono = now
             self._rate.add(count, 0, now)
-        if self._on_bytes is not None:
-            self._on_bytes(count, 0, now)
+            if self._on_bytes is not None:
+                self._on_bytes(count, 0, now)
 
     def add_rx(self, count: int):
         if count <= 0:
             return
-        now = time.monotonic()
         with self._lock:
+            now = time.monotonic()
             self.rx_bytes += count
             self.last_active_mono = now
             self._rate.add(0, count, now)
-        if self._on_bytes is not None:
-            self._on_bytes(0, count, now)
+            if self._on_bytes is not None:
+                self._on_bytes(0, count, now)
 
     def force_close(self):
         with self._lock:
@@ -614,9 +624,72 @@ class ActiveConnection:
                 "active": idle_s <= ACTIVE_WINDOW_SECONDS,
             }
 
+    def reset_history_bytes(self, *, counted_in_stats: bool):
+        with self._lock:
+            self._history_tx_base = self.tx_bytes
+            self._history_rx_base = self.rx_bytes
+            self.counted_in_stats = counted_in_stats
+
+    def finished_row(self, *, closed_by_user: bool) -> dict | None:
+        with self._lock:
+            tx = self.tx_bytes - self._history_tx_base
+            rx = self.rx_bytes - self._history_rx_base
+            if not (tx or rx):
+                return None
+            ended_at = time.time()
+            return {
+                **self.to_dict(time.monotonic()),
+                "ended_at": ended_at,
+                "ended_time": time.strftime("%m-%d %H:%M:%S", time.localtime(ended_at)),
+                "tx_bytes": tx,
+                "rx_bytes": rx,
+                "tx_bps": 0,
+                "rx_bps": 0,
+                "active": False,
+                "closed_by_user": closed_by_user,
+            }
+
+
+class _ConnectionHistory:
+    """Keep recent closes and large transfers globally and per process group."""
+
+    def __init__(self):
+        self.total = 0
+        self._recent = deque(maxlen=_HISTORY_RECENT_MAX)
+        self._largest = {"tx_bytes": [], "rx_bytes": []}
+        self._owner_largest: OrderedDict[tuple, dict[str, tuple[int, dict]]] = OrderedDict()
+
+    def append(self, row: dict, owner_key: tuple):
+        self.total += 1
+        entry = (self.total, row)
+        self._recent.append(entry)
+        owner_rows = self._owner_largest.setdefault(owner_key, {})
+        self._owner_largest.move_to_end(owner_key)
+        if len(self._owner_largest) > _PROC_STATS_MAX:
+            self._owner_largest.popitem(last=False)
+        for field, heap in self._largest.items():
+            if not row[field]:
+                continue
+            previous = owner_rows.get(field)
+            if previous is None or row[field] >= previous[1][field]:
+                owner_rows[field] = entry
+            item = (row[field], self.total, row)
+            if len(heap) < _HISTORY_LARGEST_MAX:
+                heapq.heappush(heap, item)
+            else:
+                heapq.heappushpop(heap, item)
+
+    def rows(self) -> list[dict]:
+        by_order = dict(self._recent)
+        for heap in self._largest.values():
+            by_order.update((order, row) for _, order, row in heap)
+        for owner_rows in self._owner_largest.values():
+            by_order.update(owner_rows.values())
+        return [by_order[order] for order in sorted(by_order, reverse=True)]
+
 
 class ConnectionRegistry:
-    """Thread-safe registry of live proxy tunnels, real-time rates, and cumulative stats."""
+    """Track live connections, completed transfers, and cumulative traffic."""
 
     def __init__(
         self,
@@ -630,9 +703,13 @@ class ConnectionRegistry:
             self._ancestor_resolver = resolve_process_ancestors
         else:
             self._ancestor_resolver = None
-        self._lock = threading.Lock()
+        # A transfer updates its connection and cumulative counters in the same lock.
+        self._lock = threading.RLock()
         self._seq = 0
         self._conns: dict[str, ActiveConnection] = {}
+        self._closing: dict[str, ActiveConnection] = {}
+        self._history = _ConnectionHistory()
+        self._history_revision = 0
         self._conn_proc_key: dict[str, tuple] = {}
         self._global_rate = _SlidingRateMeter()
         self._cum_tx = 0
@@ -747,6 +824,7 @@ class ConnectionRegistry:
                 process_path=proc_path,
                 ancestors=ancestors,
                 on_bytes=lambda tx, rx, now, pk=proc_key: self._record_bytes(pk, tx, rx, now),
+                lock=self._lock,
                 left_sock=left_sock,
                 right_sock=right_sock,
             )
@@ -756,27 +834,26 @@ class ConnectionRegistry:
 
     def unregister(self, conn_id: str):
         with self._lock:
-            conn = self._conns.pop(conn_id, None)
-            pk = self._conn_proc_key.pop(conn_id, None)
-            if (
-                conn is not None
-                and pk is not None
-                and conn.pid <= 0
-                and not conn.process
-                and not conn.process_path
-                and conn.tx_bytes == 0
-                and conn.rx_bytes == 0
+            closing = self._closing.pop(conn_id, None)
+            conn = closing or self._conns.pop(conn_id, None)
+            if conn is None:
+                return
+            pk = self._conn_proc_key.pop(conn_id)
+            row = conn.finished_row(closed_by_user=closing is not None or conn.closed_by_user)
+            if row is not None:
+                self._history.append(row, pk)
+                self._history_revision += 1
+            stat = self._proc_stats.get(pk)
+            if stat is None:
+                return
+            if not conn.counted_in_stats and row is not None:
+                stat.conn_count += 1
+            elif conn.counted_in_stats and conn.pid <= 0 and not (
+                conn.process or conn.process_path or conn.tx_bytes or conn.rx_bytes
             ):
-                stat = self._proc_stats.get(pk)
-                if stat is not None:
-                    stat.conn_count = max(0, stat.conn_count - 1)
-                    if (
-                        stat.conn_count == 0
-                        and stat.tx_bytes == 0
-                        and stat.rx_bytes == 0
-                        and pk not in self._conn_proc_key.values()
-                    ):
-                        self._proc_stats.pop(pk, None)
+                stat.conn_count = max(0, stat.conn_count - 1)
+            if not (stat.conn_count or stat.tx_bytes or stat.rx_bytes) and pk not in self._conn_proc_key.values():
+                self._proc_stats.pop(pk, None)
 
     def count(self) -> int:
         with self._lock:
@@ -785,36 +862,41 @@ class ConnectionRegistry:
     def close_one(self, conn_id: str) -> int:
         with self._lock:
             conn = self._conns.pop(conn_id, None)
-            self._conn_proc_key.pop(conn_id, None)
-        if conn is None:
-            return 0
+            if conn is None:
+                return 0
+            # The relay may still be reporting its final transfer before unregistering.
+            self._closing[conn_id] = conn
         conn.force_close()
         return 1
 
     def close_all(self) -> int:
         with self._lock:
             items = list(self._conns.values())
+            self._closing.update(self._conns)
             self._conns.clear()
-            self._conn_proc_key.clear()
         for conn in items:
             conn.force_close()
         return len(items)
 
     def reset_stats(self):
-        """Reset session cumulative byte counters and clear disconnected process history."""
+        """Clear history and cumulative counters while retaining live connections."""
         now_wall = time.time()
         with self._lock:
             self._cum_tx = 0
             self._cum_rx = 0
             self._stats_since = time.strftime("%H:%M:%S", time.localtime(now_wall))
-            active_counts: dict[tuple, int] = {}
-            for pk in self._conn_proc_key.values():
-                active_counts[pk] = active_counts.get(pk, 0) + 1
-            for pk in list(self._proc_stats.keys()):
-                if pk not in active_counts:
+            self._history = _ConnectionHistory()
+            self._history_revision += 1
+            for conn in self._conns.values():
+                conn.reset_history_bytes(counted_in_stats=True)
+            for conn in self._closing.values():
+                conn.reset_history_bytes(counted_in_stats=False)
+            active_counts = Counter(self._conn_proc_key[conn_id] for conn_id in self._conns)
+            tracked_keys = set(self._conn_proc_key.values())
+            for pk, stat in list(self._proc_stats.items()):
+                if pk not in tracked_keys:
                     self._proc_stats.pop(pk, None)
                 else:
-                    stat = self._proc_stats[pk]
                     stat.tx_bytes = 0
                     stat.rx_bytes = 0
                     stat.conn_count = active_counts[pk]
@@ -822,15 +904,17 @@ class ConnectionRegistry:
                     stat.last_seen_time = self._stats_since
 
     def snapshot(self) -> dict:
-        now_mono = time.monotonic()
         with self._lock:
-            items = list(reversed(self._conns.values()))
+            now_mono = time.monotonic()
+            rows = [conn.to_dict(now_mono) for conn in reversed(self._conns.values())]
             tx_bps, rx_bps = self._global_rate.rate(now_mono)
             cum_tx = self._cum_tx
             cum_rx = self._cum_rx
             stats_since = self._stats_since
-            proc_rows = [stat.to_dict(now_mono) for stat in self._proc_stats.values()]
-        rows = [conn.to_dict(now_mono) for conn in items]
+            proc_rows = [
+                stat.to_dict(now_mono) for stat in self._proc_stats.values()
+                if stat.conn_count or stat.tx_bytes or stat.rx_bytes
+            ]
         total_tx = sum(r["tx_bytes"] for r in rows)
         total_rx = sum(r["rx_bytes"] for r in rows)
         return {
@@ -845,4 +929,18 @@ class ConnectionRegistry:
             "cumulative_rx": cum_rx,
             "stats_since": stats_since,
             "process_stats": proc_rows,
+        }
+
+    def history_snapshot(self, revision: str = "") -> dict:
+        with self._lock:
+            current = self._history_revision
+            if revision == str(current):
+                return {"ok": True, "revision": current, "unchanged": True}
+            rows = self._history.rows()
+            total = self._history.total
+        return {
+            "ok": True,
+            "revision": current,
+            "connections": [{**row, "ancestors": [dict(item) for item in row["ancestors"]]} for row in rows],
+            "total": total,
         }

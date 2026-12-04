@@ -706,6 +706,7 @@ _EMPTY_EXIT_IP_DETAILS = {
     "timezone": "",
     "fraud_score": None,
     "is_residential": None,
+    "is_broadcast": None,
 }
 
 
@@ -754,6 +755,7 @@ def _parse_exit_ip_response(raw: str) -> dict:
         ):
             fraud_score = None
         residential = data.get("isResidential")
+        broadcast = data.get("isBroadcast")
         return {
             "ip": str(parsed_ip),
             "country_code": country_code,
@@ -766,6 +768,7 @@ def _parse_exit_ip_response(raw: str) -> dict:
             "timezone": timezone,
             "fraud_score": fraud_score,
             "is_residential": residential if isinstance(residential, bool) else None,
+            "is_broadcast": broadcast if isinstance(broadcast, bool) else None,
         }
     parsed_ip = ipaddress.ip_address(text)
     return {"ip": str(parsed_ip), **_EMPTY_EXIT_IP_DETAILS}
@@ -854,7 +857,7 @@ def query_exit_ip(cfg, url: str = EXIT_IP_URL, timeout: float = 6.0) -> dict:
 
     tag_source = ""
     if info is not None and ippure is not None:
-        tags = {key: ippure[key] for key in ("fraud_score", "is_residential")}
+        tags = {key: ippure[key] for key in ("fraud_score", "is_residential", "is_broadcast")}
         if any(value is not None for value in tags.values()):
             info = {**info, **tags}
             tag_source = IPPURE_EXIT_IP_URL
@@ -1522,6 +1525,7 @@ def make_state():
         apps.append({
             **app,
             "resolved_exe": exe,
+            "canonical_exe": os.path.realpath(exe) if exe else "",
             "exists": Path(exe).is_file(),
             "detected_kind": kind,
             "effective_kind": eff_kind,
@@ -2071,11 +2075,42 @@ def _read_chunked_body(stream, max_bytes=PROXY_MAX_BODY_BYTES) -> bytes:
 _conn_registry = conn_tracker.ConnectionRegistry()
 
 
+def _send_counted(sock, data, count_bytes=None):
+    if count_bytes is None:
+        sock.sendall(data)
+        return
+
+    remaining = memoryview(data)
+    timeout = sock.gettimeout()
+    deadline = time.monotonic() + timeout if timeout else None
+    adjusted_timeout = False
+    try:
+        while remaining:
+            sent = sock.send(remaining)
+            if not sent:
+                raise BrokenPipeError("连接已关闭")
+            count_bytes(sent)
+            remaining = remaining[sent:]
+            if remaining and deadline is not None:
+                # Preserve sendall's timeout for the whole write.
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError("发送超时")
+                sock.settimeout(left)
+                adjusted_timeout = True
+    finally:
+        if adjusted_timeout and sock.fileno() >= 0:
+            try:
+                sock.settimeout(timeout)
+            except OSError:
+                pass  # The UI may have closed this socket during the write.
+
+
 def _relay_sockets(left, right, initial_right_to_left=b"", conn=None):
+    add_tx = conn.add_tx if conn is not None else None
+    add_rx = conn.add_rx if conn is not None else None
     if initial_right_to_left:
-        left.sendall(initial_right_to_left)
-        if conn is not None:
-            conn.add_rx(len(initial_right_to_left))
+        _send_counted(left, initial_right_to_left, add_rx)
         _touch_proxy_activity()
     sockets = [left, right]
     last_activity = time.monotonic()
@@ -2094,12 +2129,7 @@ def _relay_sockets(left, right, initial_right_to_left=b"", conn=None):
                 sockets.remove(source)
                 continue
             destination = right if source is left else left
-            destination.sendall(data)
-            if conn is not None:
-                if source is left:
-                    conn.add_tx(len(data))
-                else:
-                    conn.add_rx(len(data))
+            _send_counted(destination, data, add_tx if source is left else add_rx)
             last_activity = time.monotonic()
             _touch_proxy_activity()
 
@@ -2392,16 +2422,14 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 owner_info=self.owner_info,
             )
             try:
-                upstream.sendall(request)
-                conn.add_tx(len(request))
+                _send_counted(upstream, request, conn.add_tx)
                 self.close_connection = True
                 while True:
                     chunk = upstream.recv(PROXY_BUFFER)
                     if not chunk:
                         break
                     response_started = True
-                    self.connection.sendall(chunk)
-                    conn.add_rx(len(chunk))
+                    _send_counted(self.connection, chunk, conn.add_rx)
                     _touch_proxy_activity()
                 _record_proxy_event(host, action, rule=rule)
             finally:
@@ -2950,6 +2978,10 @@ class Handler(BaseHTTPRequestHandler):
 
             if parsed.path == "/api/connections":
                 self.send_json(_conn_registry.snapshot())
+                return
+
+            if parsed.path == "/api/connections/history":
+                self.send_json(_conn_registry.history_snapshot(query.get("revision", [""])[0]))
                 return
             
             if parsed.path == "/api/inspect":
