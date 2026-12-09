@@ -816,7 +816,14 @@ async function startServer() {
     socket.on('error', () => wsClients.delete(socket));
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  return { server, requests, wsMessages, url: `http://127.0.0.1:${server.address().port}` };
+  const setConnections = ({ active, ended } = {}) => {
+    if (active !== undefined) activeConnections = active;
+    if (ended !== undefined) {
+      endedConnections = ended;
+      endedRevision += 1;
+    }
+  };
+  return { server, requests, wsMessages, setConnections, url: `http://127.0.0.1:${server.address().port}` };
 }
 
 async function startBrowser(browser) {
@@ -1089,7 +1096,7 @@ test('DroidBridge dashboard keeps ADB settings independent from proxy settings',
 });
 
 test('DroidBridge dashboard live chain, search, routing feed and undo', { timeout: 60000 }, async (t) => {
-  const { server, requests, wsMessages, url } = await startServer();
+  const { server, requests, wsMessages, setConnections, url } = await startServer();
   const browser = await startBrowser(findBrowser());
   t.after(async () => {
     await browser.close();
@@ -1859,6 +1866,139 @@ test('DroidBridge dashboard live chain, search, routing feed and undo', { timeou
 
     // Return to events tab so subsequent tests start cleanly
     await browser.evaluate("document.querySelector('#tabEvents').click()");
+  });
+
+  await t.test('collapses repeated target connections in both ended and active views with aggregate sorting and batch close', async () => {
+    const baseChild = {
+      protocol: 'HTTPS', action: 'PROXY', rule: 'MATCH,PROXY', client: '127.0.0.1:54000',
+      process: 'agy.EXE', process_path: 'C:\\Users\\SR\\.mirasim\\agents\\antigravity\\current\\bin\\agy.EXE',
+      ancestors: [{ pid: 1672, process: 'app.exe', process_path: 'C:\\Apps\\Example\\app.exe' }],
+    };
+    setConnections({
+      ended: [
+        { ...baseChild, id: 'ce1', host: 'daily-cloudcode-pa.googleapis.com', target: 'daily-cloudcode-pa.googleapis.com:443', pid: 13800, duration_s: 900, started_time: '09:26:04', ended_at: 1796268064, ended_time: '12-09 09:41:04', tx_bytes: 10 * 1048576, rx_bytes: 200 * 1024 },
+        { ...baseChild, id: 'ce2', host: 'daily-cloudcode-pa.googleapis.com', target: 'daily-cloudcode-pa.googleapis.com:443', pid: 13800, duration_s: 600, started_time: '09:22:52', ended_at: 1796267572, ended_time: '12-09 09:32:52', tx_bytes: 8 * 1048576, rx_bytes: 100 * 1024 },
+        { ...baseChild, id: 'ce3', host: 'daily-cloudcode-pa.googleapis.com', target: 'daily-cloudcode-pa.googleapis.com:443', pid: 13801, duration_s: 300, started_time: '09:14:04', ended_at: 1796266744, ended_time: '12-09 09:19:04', tx_bytes: 6 * 1048576, rx_bytes: 50 * 1024 },
+        { ...baseChild, id: 'ce4', host: 'single-large.example.test', target: 'single-large.example.test:443', pid: 13802, duration_s: 120, started_time: '09:10:00', ended_at: 1796266200, ended_time: '12-09 09:12:00', tx_bytes: 15 * 1048576, rx_bytes: 1024 * 1024 },
+      ],
+      active: [
+        { ...baseChild, id: 'ca1', host: 'daily-cloudcode-pa.googleapis.com', target: 'daily-cloudcode-pa.googleapis.com:443', pid: 13800, started_time: '09:40:00', duration_s: 120, tx_bytes: 20480, rx_bytes: 102400, tx_bps: 4096, rx_bps: 20480, active: true },
+        { ...baseChild, id: 'ca2', host: 'daily-cloudcode-pa.googleapis.com', target: 'daily-cloudcode-pa.googleapis.com:443', pid: 13800, started_time: '09:41:00', duration_s: 60, tx_bytes: 10240, rx_bytes: 51200, tx_bps: 2048, rx_bps: 10240, active: false },
+        { id: 'ca3', host: 'www.baidu.com', port: 443, target: 'www.baidu.com:443', protocol: 'HTTPS', action: 'DIRECT', rule: 'DOMAIN-SUFFIX,baidu.com,DIRECT', client: '127.0.0.1:54010', pid: 8820, process: 'chrome.exe', process_path: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe', ancestors: [], started_time: '09:41:10', duration_s: 45, tx_bytes: 1024, rx_bytes: 2048, tx_bps: 0, rx_bps: 0, active: false },
+      ],
+    });
+
+    // 1. Ended connections: 3 repeated target requests collapse into 1 cluster and sort ahead of 15 MB single row (24 MB > 15 MB)
+    await browser.evaluate(`(() => {
+      document.querySelector('#navTraffic').click();
+      document.querySelector('#tabConnections').click();
+      document.querySelector('[data-cview="ended"]').click();
+      document.querySelector('#connHistorySort').value = 'tx_bytes';
+      loadClosedConnections(true);
+    })()`);
+    await browser.waitFor("document.querySelectorAll('#connsBody .conn-cluster').length === 1");
+    const endedSummary = await browser.evaluate(`(() => {
+      const children = [...document.querySelector('#connsBody').children];
+      const cluster = document.querySelector('#connsBody .conn-cluster');
+      return {
+        topOrder: children.map((el) => el.classList.contains('conn-cluster') ? 'cluster:' + el.querySelector('.conn-target').textContent : 'row:' + el.dataset.cid),
+        expanded: cluster.querySelector('.conn-cluster-toggle').getAttribute('aria-expanded'),
+        countText: cluster.querySelector('.conn-count-pill').textContent.trim(),
+        bytesText: cluster.querySelector('.conn-cluster-head .conn-bytes').textContent.trim(),
+        metaText: cluster.querySelector('.conn-cluster-head .conn-meta').textContent,
+        visibleDetailRows: cluster.querySelectorAll('.conn-cluster-body .conn-row').length,
+        detailHidden: getComputedStyle(cluster.querySelector('.conn-cluster-body')).display === 'none',
+      };
+    })()`);
+    assert.deepEqual(endedSummary.topOrder, ['cluster:daily-cloudcode-pa.googleapis.com:443', 'row:ce4']);
+    assert.equal(endedSummary.expanded, 'false');
+    assert.equal(endedSummary.countText, '3 次');
+    assert.equal(endedSummary.bytesText, '↑ 24.00 MB · ↓ 350.0 KB');
+    assert.match(endedSummary.metaText, /最近结束 12-09 09:41:04/);
+    assert.match(endedSummary.metaText, /累计持续 30:00/);
+    assert.match(endedSummary.metaText, /2 个 PID/);
+    assert.equal(endedSummary.detailHidden, true);
+
+    // Expand cluster to inspect individual ended rows, then collapse back
+    await browser.evaluate("document.querySelector('#connsBody .conn-cluster-toggle').click()");
+    const expandedInfo = await browser.evaluate(`(() => {
+      const cluster = document.querySelector('#connsBody .conn-cluster');
+      return {
+        expanded: cluster.querySelector('.conn-cluster-toggle').getAttribute('aria-expanded'),
+        detailVisible: getComputedStyle(cluster.querySelector('.conn-cluster-body')).display !== 'none',
+        detailIds: [...cluster.querySelectorAll('.conn-cluster-body .conn-row')].map((r) => r.dataset.cid),
+      };
+    })()`);
+    assert.equal(expandedInfo.expanded, 'true');
+    assert.equal(expandedInfo.detailVisible, true);
+    assert.deepEqual(expandedInfo.detailIds, ['ce1', 'ce2', 'ce3']);
+
+    // Sort by download: single-large (1 MB) moves ahead of cluster (350 KB)
+    await browser.evaluate(`(() => {
+      const sel = document.querySelector('#connHistorySort');
+      sel.value = 'rx_bytes';
+      sel.dispatchEvent(new Event('change'));
+    })()`);
+    assert.deepEqual(await browser.evaluate("[...document.querySelector('#connsBody').children].map((el) => el.classList.contains('conn-cluster') ? 'cluster' : el.dataset.cid)"), ['ce4', 'cluster']);
+
+    // Mobile 390px: no horizontal overflow while expanded
+    await browser.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+    assert.equal(await browser.evaluate("document.querySelector('#connsBody').scrollWidth > document.querySelector('#connsBody').clientWidth"), false);
+    await browser.send('Emulation.setDeviceMetricsOverride', { width: 1120, height: 780, deviceScaleFactor: 1, mobile: false });
+
+    // Searching a unique PID leaves 1 match -> renders as a plain single row without cluster wrapper
+    await browser.evaluate(`(() => {
+      const input = document.querySelector('#connSearch');
+      input.value = '13801';
+      input.dispatchEvent(new Event('input'));
+    })()`);
+    assert.equal(await browser.evaluate("document.querySelectorAll('#connsBody .conn-cluster').length"), 0);
+    assert.deepEqual(await browser.evaluate("[...document.querySelectorAll('#connsBody .conn-row')].map((r) => r.dataset.cid)"), ['ce3']);
+    await browser.evaluate("document.querySelector('#btnConnSearchClear').click()");
+
+    // 2. Active connections: grouped mode collapses repeated target under app group, shows aggregate speed/bytes and batch close
+    await browser.evaluate("document.querySelector('#btnConnViewActive').click(); loadConnections()");
+    await browser.waitFor("document.querySelectorAll('#connsBody .conn-cluster').length === 1");
+    const activeCluster = await browser.evaluate(`(() => {
+      const cluster = document.querySelector('#connsBody .conn-group[data-gkey="app:sample-app"] .conn-cluster');
+      return {
+        expanded: cluster.querySelector('.conn-cluster-toggle').getAttribute('aria-expanded'),
+        countText: cluster.querySelector('.conn-count-pill').textContent.trim(),
+        liveDot: cluster.querySelector('.conn-dot').classList.contains('live'),
+        speedText: cluster.querySelector('.conn-row-speed')?.textContent?.trim() || '',
+        bytesText: cluster.querySelector('.conn-cluster-head .conn-bytes')?.textContent?.trim() || '',
+        hasQuickRule: !!cluster.querySelector('.conn-cluster-head [data-qhost="daily-cloudcode-pa.googleapis.com"]'),
+        closeBtnText: cluster.querySelector('.conn-cluster-head .conn-close-btn')?.textContent?.trim() || '',
+        closeIds: cluster.querySelector('.conn-cluster-head .conn-close-btn')?.dataset.gids || '',
+      };
+    })()`);
+    assert.deepEqual(activeCluster, {
+      expanded: 'false',
+      countText: '2 次',
+      liveDot: true,
+      speedText: '↑ 6.0 KB/s · ↓ 30.0 KB/s',
+      bytesText: '↑ 30.0 KB · ↓ 150.0 KB',
+      hasQuickRule: true,
+      closeBtnText: '断开全部',
+      closeIds: 'ca1,ca2',
+    });
+
+    // Flat mode also collapses repeated target by app + target
+    await browser.evaluate("document.querySelector('#btnConnModeFlat').click()");
+    assert.equal(await browser.evaluate("document.querySelectorAll('#connsBody .conn-cluster').length"), 1);
+    assert.equal(await browser.evaluate("document.querySelector('#connsBody .conn-cluster .conn-proc').textContent.trim()"), 'agy.EXE');
+    await browser.evaluate("document.querySelector('#btnConnModeGroup').click()");
+
+    // Batch close from cluster header asks confirmation then closes both connections
+    await browser.evaluate("document.querySelector('#connsBody .conn-cluster-head .conn-close-btn').click()");
+    await browser.waitFor("document.querySelector('#confirm').hidden === false");
+    assert.match(await browser.evaluate("document.querySelector('#confirmBody').textContent"), /2 条活跃连接/);
+    await browser.evaluate("document.querySelector('#confirmOk').click()");
+    await browser.waitFor("document.querySelectorAll('#connsBody .conn-cluster').length === 0 && document.querySelectorAll('#connsBody .conn-row').length === 1");
+
+    // Clean up for subsequent tests
+    setConnections({ active: [], ended: [] });
+    await browser.evaluate("loadConnections(); document.querySelector('#tabEvents').click()");
   });
 
   await t.test('rules subtab in traffic center provides code editor with line numbers, Tab/Shift+Tab, Enter auto-indent, Ctrl+/, and domain testing', async () => {

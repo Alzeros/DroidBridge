@@ -571,6 +571,34 @@
   }
   .conn-close-btn:hover:not(:disabled){background:hsl(var(--red));border-color:hsl(var(--red));color:#fff}
   .conn-close-btn:disabled{opacity:.5;cursor:not-allowed}
+  .conn-cluster{border-bottom:1px dashed hsl(var(--line))}
+  .conn-cluster:last-child{border-bottom:0}
+  .conn-cluster-head{
+    display:grid;grid-template-columns:minmax(0,1fr) auto;gap:var(--space-3);align-items:center;
+    padding:9px 0;font-size:var(--text-sm);
+  }
+  .conn-cluster-toggle{
+    display:flex;align-items:flex-start;gap:6px;min-width:0;width:100%;border:0;background:transparent;
+    padding:0;text-align:left;color:inherit;cursor:pointer;
+  }
+  .conn-cluster-toggle:hover .conn-target{color:hsl(var(--primary))}
+  .conn-cluster-chevron{
+    width:14px;height:14px;margin-top:3px;color:hsl(var(--muted));flex:none;
+    transition:transform var(--transition);transform:rotate(-90deg);
+  }
+  .conn-cluster.expanded .conn-cluster-chevron{transform:rotate(0deg)}
+  .conn-count-pill{
+    flex:none;padding:1px 6px;border-radius:999px;font-size:10.5px;font-weight:650;line-height:1.4;
+    background:hsl(var(--primary-soft));color:hsl(var(--primary));border:1px solid hsl(var(--primary) / .18);white-space:nowrap;
+  }
+  .conn-cluster.ended .conn-cluster-head .conn-bytes{font-weight:650;font-variant-numeric:tabular-nums;white-space:nowrap}
+  .conn-cluster.ended .conn-cluster-head .conn-meta{padding-left:0}
+  .conn-cluster-body{
+    display:none;margin:0 0 8px 6px;padding:2px 0 2px 14px;
+    border-left:2px solid hsl(var(--line));background:hsl(220 30% 98.6%);border-radius:0 8px 8px 0;
+  }
+  .conn-cluster.expanded .conn-cluster-body{display:block}
+  .conn-cluster-body .conn-row{padding:7px 10px 7px 0}
 
   .log-panel{display:flex;flex-direction:column;flex:1;min-height:0}
   .log-bar{
@@ -1037,6 +1065,8 @@
     .conn-group-right{max-width:100%}
     .conn-group-body{padding:2px 10px 6px}
     .conn-row{grid-template-columns:1fr;gap:8px}
+    .conn-cluster-head{grid-template-columns:1fr;gap:8px}
+    .conn-cluster-body{margin-left:2px;padding-left:10px}
     .conn-meta{padding-left:0}
     .conn-side{justify-content:flex-end}
     .log-list{max-height:60vh}
@@ -1811,6 +1841,7 @@ let CONN_APP_FILTER = 'all';
 let CONN_GROUP_MODE = 'group';
 let CONN_VIEW = 'active';
 let COLLAPSED_CONN_GROUPS = new Set();
+let EXPANDED_CONN_CLUSTERS = new Set();
 let CONN_QUERY = '';
 let DIAGNOSTIC_TAB = 'events';
 let ACTIVE_CONNS = { connections: [], total: 0, total_tx: 0, total_rx: 0 };
@@ -2749,6 +2780,145 @@ function renderConnRowHtml(c, showProcPill, attr){
     </div>
   </div>`;
 }
+function groupConnsByTarget(entries, view, sortField){
+  const map = new Map();
+  const ended = view === 'ended';
+  for(const item of entries){
+    const c = item.conn;
+    const attr = item.attr || connAttribution(c);
+    const act = (c.action || '').toUpperCase();
+    const key = `${view}|${attr.key}|${c.target || ''}|${act}`;
+    let bucket = map.get(key);
+    if(!bucket){
+      bucket = {
+        key, view, ended, attr,
+        target: c.target || '',
+        host: c.host || '',
+        action: act,
+        items: [],
+        tx: 0, rx: 0, tx_bps: 0, rx_bps: 0,
+        duration_sum: 0, duration_max: 0,
+        latest_ended_at: -1, latest_ended_time: '',
+        active: false,
+        pids: new Set(), procs: new Set(), childProcs: new Set(), rules: new Set(), protos: new Set(),
+      };
+      map.set(key, bucket);
+    }
+    bucket.items.push({conn: c, attr});
+    bucket.tx += Number(c.tx_bytes || 0);
+    bucket.rx += Number(c.rx_bytes || 0);
+    bucket.tx_bps += Number(c.tx_bps || 0);
+    bucket.rx_bps += Number(c.rx_bps || 0);
+    const dur = Number(c.duration_s || 0);
+    bucket.duration_sum += dur;
+    if(dur > bucket.duration_max) bucket.duration_max = dur;
+    if(c.ended_at != null && Number(c.ended_at) > bucket.latest_ended_at){
+      bucket.latest_ended_at = Number(c.ended_at);
+      bucket.latest_ended_time = c.ended_time || '';
+    }
+    if(c.active) bucket.active = true;
+    if(c.pid) bucket.pids.add(c.pid);
+    if(c.process) bucket.procs.add(c.process);
+    if(attr.isChild && attr.ownProc) bucket.childProcs.add(attr.ownProc);
+    if(c.rule) bucket.rules.add(c.rule);
+    bucket.protos.add(c.protocol || 'TCP');
+  }
+  const buckets = [...map.values()];
+  if(ended && sortField){
+    for(const b of buckets){
+      if(b.items.length > 1) b.items.sort((a, b2) => Number(b2.conn[sortField] || 0) - Number(a.conn[sortField] || 0));
+    }
+    const metric = b => sortField === 'tx_bytes' ? b.tx : sortField === 'rx_bytes' ? b.rx : b.latest_ended_at;
+    buckets.sort((a, b) => metric(b) - metric(a));
+  }
+  return buckets;
+}
+function renderConnClusterHtml(cluster, showProcPill){
+  const expanded = EXPANDED_CONN_CLUSTERS.has(cluster.key);
+  const ended = cluster.ended;
+  const act = cluster.action;
+  const cls = act === 'PROXY' ? 'proxy' : act === 'DIRECT' ? 'direct' : 'bad';
+  const label = act === 'PROXY' ? '走代理' : act === 'DIRECT' ? '直连' : act;
+  const nextAct = act === 'PROXY' ? 'DIRECT' : (act === 'DIRECT' ? 'PROXY' : '');
+  const quickBtn = !ended && nextAct && cluster.host
+    ? `<button class="event-quick-btn" type="button" data-qhost="${esc(cluster.host)}" data-qact="${nextAct}" title="将 ${esc(cluster.host)} 设为${nextAct === 'DIRECT' ? '直连' : '走代理'}">${nextAct === 'DIRECT' ? '改直连' : '改代理'}</button>`
+    : '';
+  const protoLabel = cluster.protos.size > 1 ? [...cluster.protos].join('/') : ([...cluster.protos][0] || 'TCP');
+  const procNames = [...cluster.procs];
+  const childNames = [...cluster.childProcs];
+  const pidList = [...cluster.pids];
+  let procPill = '';
+  if(showProcPill){
+    const procTitle = [
+      cluster.attr.app ? cluster.attr.title : '',
+      procNames.length ? procNames.join(', ') : '未知进程',
+      pidList.length ? `PID ${pidList.join(', ')}` : '',
+    ].filter(Boolean).join(' · ');
+    if(procNames.length === 1){
+      const procLabel = procNames[0];
+      const owner = ended && cluster.attr.app && cluster.attr.title !== procLabel ? `${cluster.attr.title} / ${procLabel}` : procLabel;
+      procPill = `<span class="conn-proc" title="${esc(procTitle)}">${esc(owner)}</span>`;
+    }else if(procNames.length > 1){
+      const head = ended && cluster.attr.app ? cluster.attr.title : procNames[0];
+      procPill = `<span class="conn-proc" title="${esc(procTitle)}">${esc(`${head} 等 ${procNames.length} 个进程`)}</span>`;
+    }else{
+      procPill = `<span class="conn-proc unknown" title="${esc(procTitle)}">本机进程</span>`;
+    }
+  }else if(childNames.length === 1){
+    procPill = `<span class="conn-proc child" title="子进程 · ${esc(childNames[0])}">${esc(childNames[0])}</span>`;
+  }else if(childNames.length > 1){
+    procPill = `<span class="conn-proc child" title="子进程 · ${esc(childNames.join(', '))}">${childNames.length} 个子进程</span>`;
+  }
+  const ruleList = [...cluster.rules];
+  const ruleText = ruleList.length > 1 ? `${ruleList[0]} 等` : (ruleList[0] || '');
+  const ruleTitle = ruleList.join(' / ');
+  const speedMeta = !ended && (cluster.tx_bps > 0 || cluster.rx_bps > 0)
+    ? `<span class="conn-row-speed" title="汇总最近 2 秒实时速率">${formatSpeedPair(cluster.tx_bps, cluster.rx_bps)}</span>`
+    : '';
+  const traffic = `<span class="conn-bytes" title="汇总上传量与下载量">↑ ${formatBytes(cluster.tx)} · ↓ ${formatBytes(cluster.rx)}</span>`;
+  const pidMeta = pidList.length === 1
+    ? `<span>PID ${esc(pidList[0])}</span>`
+    : pidList.length > 1
+    ? `<span title="PID ${esc(pidList.join(', '))}">${pidList.length} 个 PID</span>`
+    : '';
+  const closeIds = cluster.items.map(x => x.conn.id).join(',');
+  return `<div class="conn-cluster${ended ? ' ended' : ''}${expanded ? ' expanded' : ''}" data-ckey="${esc(cluster.key)}">
+    <div class="conn-cluster-head">
+      <button type="button" class="conn-cluster-toggle" data-ctoggle="${esc(cluster.key)}" aria-expanded="${String(expanded)}" title="${expanded ? '收起请求明细' : '展开查看 ' + cluster.items.length + ' 条请求明细'}">
+        <svg class="conn-cluster-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+        <div class="conn-main">
+          <div class="conn-head">
+            ${ended ? '' : `<span class="conn-dot${cluster.active ? ' live' : ''}" title="${cluster.active ? '组内有连接正在传输数据' : '组内连接均处于空闲'}"></span>`}
+            <span class="conn-target" title="${esc(cluster.target)}">${esc(cluster.target)}</span>
+            <span class="conn-proto">${esc(protoLabel)}</span>
+            <span class="conn-count-pill">${cluster.items.length} 次</span>
+            ${procPill}
+          </div>
+          <div class="conn-meta">
+            ${ruleText ? `<span class="conn-rule" title="${esc(ruleTitle)}">${esc(ruleText)}</span>` : ''}
+            ${ended && cluster.latest_ended_time ? `<span>最近结束 ${esc(cluster.latest_ended_time)}</span>` : ''}
+            <span>${ended ? '累计持续' : '最长已维持'} ${formatDuration(ended ? cluster.duration_sum : cluster.duration_max)}</span>
+            ${ended ? '' : traffic}
+            ${speedMeta}
+            ${pidMeta}
+          </div>
+        </div>
+      </button>
+      <div class="conn-side">
+        <span class="badge ${cls}">${label}</span>
+        ${ended ? traffic : `${quickBtn}<button class="conn-close-btn" type="button" data-gclose="${esc(cluster.key)}" data-gtitle="${esc(cluster.target)}" data-gids="${esc(closeIds)}" title="断开到 ${esc(cluster.target)} 的全部 ${cluster.items.length} 条连接">断开全部</button>`}
+      </div>
+    </div>
+    <div class="conn-cluster-body">${cluster.items.map(x => renderConnRowHtml(x.conn, showProcPill, x.attr)).join('')}</div>
+  </div>`;
+}
+function renderConnListHtml(entries, {showProcPill = false, view = 'active', sortField = ''} = {}){
+  return groupConnsByTarget(entries, view, sortField)
+    .map(b => b.items.length > 1
+      ? renderConnClusterHtml(b, showProcPill)
+      : renderConnRowHtml(b.items[0].conn, showProcPill, b.items[0].attr))
+    .join('');
+}
 function buildAppCumulativeStats(){
   const map = new Map();
   const procStats = Array.isArray(ACTIVE_CONNS.process_stats) ? ACTIVE_CONNS.process_stats : [];
@@ -2975,7 +3145,7 @@ function renderConnections(){
   }
 
   if(CONN_GROUP_MODE === 'flat'){
-    body.innerHTML = filtered.map(c => renderConnRowHtml(c, true)).join('');
+    body.innerHTML = renderConnListHtml(filtered.map(c => ({conn: c, attr: connAttribution(c)})), {showProcPill: true, view: 'active'});
     return;
   }
 
@@ -3056,7 +3226,7 @@ function renderConnections(){
           <button type="button" class="conn-close-btn" data-gclose="${esc(g.key)}" data-gtitle="${esc(g.title)}" data-gids="${esc(closeIds)}" title="断开 ${esc(g.title)} 的全部 ${g.items.length} 条连接">断开应用</button>
         </div>
       </div>
-      <div class="conn-group-body">${g.items.map(x => renderConnRowHtml(x.conn, false, x.attr)).join('')}</div>
+      <div class="conn-group-body">${renderConnListHtml(g.items, {showProcPill: false, view: 'active'})}</div>
     </section>`;
   }).join('');
 
@@ -3085,7 +3255,7 @@ function renderClosedConnections(){
 
   const body = $('#connsBody');
   if(rows.length){
-    body.innerHTML = rows.map(row => renderConnRowHtml(row, true)).join('');
+    body.innerHTML = renderConnListHtml(rows.map(row => ({conn: row, attr: connAttribution(row)})), {showProcPill: true, view: 'ended', sortField: sort});
   }else if(CLOSED_CONNS_LOAD){
     body.innerHTML = '<div class="events-empty">正在读取已结束连接…</div>';
   }else if(CLOSED_CONNS?.error){
@@ -5435,6 +5605,14 @@ $('#connsBody').addEventListener('click', async e => {
     renderConnections();
     return;
   }
+  const cToggle = e.target.closest('button.conn-cluster-toggle[data-ctoggle]');
+  if(cToggle){
+    const key = cToggle.dataset.ctoggle;
+    if(EXPANDED_CONN_CLUSTERS.has(key)) EXPANDED_CONN_CLUSTERS.delete(key);
+    else EXPANDED_CONN_CLUSTERS.add(key);
+    renderConnections();
+    return;
+  }
   const gToggle = e.target.closest('button.conn-group-toggle[data-gtoggle]');
   if(gToggle){
     const key = gToggle.dataset.gtoggle;
@@ -5447,7 +5625,11 @@ $('#connsBody').addEventListener('click', async e => {
   if(gClose && !gClose.disabled){
     const ids = (gClose.dataset.gids || '').split(',').filter(Boolean);
     gClose.disabled = true;
-    await closeGroupConnections(gClose.dataset.gtitle || gClose.dataset.gclose, ids);
+    try{
+      await closeGroupConnections(gClose.dataset.gtitle || gClose.dataset.gclose, ids);
+    }finally{
+      if(gClose.isConnected) gClose.disabled = false;
+    }
     return;
   }
   const closeBtn = e.target.closest('button.conn-close-btn[data-cid]');
