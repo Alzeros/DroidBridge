@@ -307,6 +307,18 @@
   .card-secondary .btn.icon{width:32px;height:32px;padding:0;border-color:transparent;background:transparent;color:hsl(var(--muted));border-radius:8px}
   .card-secondary .btn.icon:hover{border-color:transparent;background:hsl(220 24% 93%);color:hsl(var(--text))}
   .card-secondary .btn.danger:hover{background:hsl(var(--red-soft));color:hsl(var(--red))}
+  .card.child{padding-left:48px;padding-top:9px;padding-bottom:9px;background:hsl(220 30% 98.6%)}
+  .card.child::after{content:"";position:absolute;left:34px;top:0;bottom:0;width:2px;background:hsl(var(--line))}
+  .card.child .avatar{width:30px;height:30px;border-radius:8px;font-size:12px}
+  .card.child .card-name{font-size:13px;font-weight:580}
+  .launch-spacer{visibility:hidden;pointer-events:none}
+  .child-toggle{
+    display:inline-flex;align-items:center;gap:3px;flex:none;border:0;background:transparent;cursor:pointer;
+    padding:2px 5px;border-radius:6px;font-size:11.5px;font-weight:550;color:hsl(var(--muted));white-space:nowrap;
+  }
+  .child-toggle:hover{background:hsl(220 24% 93%);color:hsl(var(--text))}
+  .child-toggle svg{width:12px;height:12px;transition:transform var(--transition)}
+  .child-toggle[aria-expanded="false"] svg{transform:rotate(-90deg)}
 
   .recent-strip{
     background:hsl(var(--surface));border:1px solid hsl(var(--line));border-radius:var(--radius-md);
@@ -968,6 +980,7 @@
   .input-row{display:flex;gap:var(--space-2);margin-top:5px}
   .input-row input{margin-top:0;flex:1}
   .input-row .btn{flex:none}
+  .modal-hint{margin:-6px 0 var(--space-3);font-size:12px;color:hsl(var(--muted))}
   .modal-actions{display:flex;justify-content:flex-end;gap:var(--space-2);margin-top:var(--space-5)}
   .modal.small{width:min(420px,100%)}
   .modal.small p{margin:0;color:hsl(var(--muted));font-size:var(--text-md);line-height:1.65;white-space:pre-wrap}
@@ -1030,6 +1043,10 @@
     .code-editor-shell{min-height:300px}
     .page-head{align-items:flex-start}
     .card{flex-wrap:wrap;padding:12px 14px;gap:10px 12px}
+    .card.child{padding-left:32px}
+    .card.child::after{left:20px}
+    .card.child .launch-spacer{display:none}
+    .card.child .card-actions{justify-content:flex-end}
     .card-main{flex:1 1 calc(100% - 54px)}
     .card-status:not(:empty){order:3;width:100%;padding-left:50px}
     .card-actions{order:4;width:100%;justify-content:space-between;padding-top:8px;border-top:1px solid hsl(var(--line) / .65)}
@@ -1674,6 +1691,8 @@
     </label>
     <div class="inspect" id="inspectBox">输入路径后自动识别网络栈类型</div>
     <label>启动参数（可选）<input id="fArgs" placeholder="--some-flag --foo=bar"></label>
+    <label>所属应用<select id="fParent"><option value="">无（顶层应用）</option></select></label>
+    <div class="modal-hint" id="fParentHint" hidden>该应用下已有子应用，不能再归属到其他应用</div>
     <label>网络栈类型
       <select id="fKind">
         <option value="auto">自动识别（推荐）</option>
@@ -1803,6 +1822,12 @@ let LOG_FILTER = 'all';
 let LATENCY_HISTORY = [];
 let lastGridSig = '';
 let prevIds = new Set();
+const COLLAPSED_APPS_KEY = 'droidbridge.collapsedApps';
+let COLLAPSED_APPS = new Set();
+try{ COLLAPSED_APPS = new Set(JSON.parse(localStorage.getItem(COLLAPSED_APPS_KEY) || '[]')); }catch(e){}
+function saveCollapsedApps(){
+  try{ localStorage.setItem(COLLAPSED_APPS_KEY, JSON.stringify([...COLLAPSED_APPS])); }catch(e){}
+}
 let lastEventsSig = '';
 let confirmResolver = null;
 let ADB_STATE = null;
@@ -2414,6 +2439,30 @@ function loadAppIcons(container){
     }).catch(() => img.remove());
   }
 }
+function rawParentId(app){
+  return typeof app?.parent_id === 'string' && app.parent_id !== app.id ? app.parent_id : '';
+}
+function appParentId(app, byId){
+  const pid = rawParentId(app);
+  if(!pid) return '';
+  const parent = byId.get(pid);
+  if(!parent) return '';
+  const grand = rawParentId(parent);
+  if(grand && byId.has(grand)) return '';
+  return pid;
+}
+function buildAppTree(apps){
+  const byId = new Map(apps.map(a => [a.id, a]));
+  const roots = [];
+  const children = new Map();
+  for(const a of apps){
+    const pid = appParentId(a, byId);
+    if(!pid){ roots.push(a); continue; }
+    if(!children.has(pid)) children.set(pid, []);
+    children.get(pid).push(a);
+  }
+  return {roots, children, byId};
+}
 function appMatches(a){
   if(APP_FILTER === 'running' && !(a.running || a.profile_running)) return false;
   if(APP_FILTER === 'issue' && a.exists) return false;
@@ -2423,6 +2472,72 @@ function appMatches(a){
     if(!hay.includes(q)) return false;
   }
   return true;
+}
+function appCardHtml(a, {isChild = false, childCount = 0, collapsed = false} = {}){
+  const kind = a.effective_kind;
+  const autoSuffix = a.kind==='auto' && (a.detected_kind==='electron'||a.detected_kind==='firefox') && a.evidence?.length
+    ? `（自动识别 ${a.evidence.length} 项特征）` : '';
+  const stackInfo = kind==='electron' && a.native_browser
+    ? { label:'Chromium', cls:'electron', title:'原生 Chromium 浏览器 · 环境变量 + --proxy-server 双注入' }
+    : kind==='electron'
+    ? { label:'Electron', cls:'electron', title:'Electron / Chromium · 环境变量 + --proxy-server 双注入' + autoSuffix }
+    : kind==='firefox'
+    ? { label:'Firefox', cls:'firefox', title:'Firefox / Gecko · 独立配置目录 + user.js 注入' + autoSuffix }
+    : { label:'通用', cls:'', title:'普通应用 · 环境变量注入' };
+  const stackTag = `<span class="stack-tag${stackInfo.cls?' '+stackInfo.cls:''}" title="${esc(stackInfo.title)}">${stackInfo.label}</span>`;
+
+  const isRunning = a.running || a.profile_running;
+  const statusParts = [];
+  if(!a.exists){
+    statusParts.push(`<span class="status-pill bad" title="文件不存在：${esc(a.exe)}">路径失效</span>`);
+  }
+  if(kind==='firefox'){
+    if(a.profile_running) statusParts.push('<span class="status-pill running" title="独立代理配置实例运行中"><span class="run-dot"></span>代理运行中</span>');
+    else if(a.running) statusParts.push('<span class="status-pill neutral" title="常规 Firefox 实例运行中，代理启动将使用独立配置目录互不干扰"><span class="run-dot"></span>常规运行中</span>');
+  }else if(a.running){
+    const runTip = kind==='electron' ? ' title="应用已在运行，单实例应用重新注入前需先关闭现有窗口"' : '';
+    statusParts.push(`<span class="status-pill running"${runTip}><span class="run-dot"></span>运行中</span>`);
+  }
+
+  const iconImg = appIconMarkup(a, true);
+  const childToggle = childCount
+    ? `<button class="child-toggle" type="button" data-act="toggle-children" aria-expanded="${collapsed ? 'false' : 'true'}" title="${collapsed ? '展开子应用' : '收起子应用'}">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>${childCount} 个子应用
+      </button>`
+    : '';
+  const launchBtn = isChild
+    ? `<span class="btn-launch launch-spacer" aria-hidden="true"><svg viewBox="0 0 16 16"></svg><span>启动</span></span>`
+    : `<button class="btn-launch" type="button" data-act="launch" ${a.exists?'':'disabled title="路径无效，请先编辑修正"'}>
+          <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M4.5 2.8a.75.75 0 0 1 1.14-.64l8 5.2a.75.75 0 0 1 0 1.28l-8 5.2A.75.75 0 0 1 4.5 13.2V2.8Z"/></svg>
+          <span>启动</span>
+        </button>`;
+  const childAttr = isChild ? ` data-parent-id="${esc(rawParentId(a))}"` : '';
+  return `<div class="card${isChild?' child':''}${isRunning?' running':''}${a.exists?'':' invalid'}" data-id="${esc(a.id)}"${childAttr}>
+      <div class="avatar" style="background:${colorOf(a.name)}">${iconImg}<span class="avatar-letter">${esc(initial(a.name))}</span></div>
+      <div class="card-main" title="${esc(a.exe)}">
+        <div class="card-head">
+          <div class="card-name">${esc(a.name)}</div>
+          ${stackTag}
+          ${childToggle}
+        </div>
+        ${a.note ? `<div class="card-note" title="${esc(a.note)}&#10;${esc(a.exe)}">${esc(a.note)}</div>` : ''}
+      </div>
+      <div class="card-status">${statusParts.join('')}</div>
+      <div class="card-actions">
+        ${launchBtn}
+        <div class="card-secondary">
+          <button class="btn icon" type="button" data-act="preview" title="注入详情" aria-label="注入详情">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+          </button>
+          <button class="btn icon" type="button" data-act="edit" title="编辑" aria-label="编辑">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/><path d="m15 5 4 4"/></svg>
+          </button>
+          <button class="btn icon danger" type="button" data-act="del" aria-label="删除 ${esc(a.name)}" title="删除">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2m3 0v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M10 11v6M14 11v6"/></svg>
+          </button>
+        </div>
+      </div>
+    </div>`;
 }
 function renderGrid(){
   const grid = $('#appGrid');
@@ -2436,8 +2551,8 @@ function renderGrid(){
   navAppsBadge.textContent = String(running);
   navAppsBadge.hidden = running === 0;
 
-  const sig = JSON.stringify([APP_FILTER, APP_SORT, APP_QUERY, apps.map(a =>
-    [a.id,a.name,a.exe,a.args,a.kind,a.note,a.exists,a.running,a.profile_running,a.effective_kind,a.detected_kind,a.native_browser,a.resolved_exe,a.evidence?.length||0])]);
+  const sig = JSON.stringify([APP_FILTER, APP_SORT, APP_QUERY, [...COLLAPSED_APPS], apps.map(a =>
+    [a.id,a.parent_id||'',a.name,a.exe,a.args,a.kind,a.note,a.exists,a.running,a.profile_running,a.effective_kind,a.detected_kind,a.native_browser,a.resolved_exe,a.evidence?.length||0])]);
   if(sig === lastGridSig) return;
   lastGridSig = sig;
   if(!apps.length){
@@ -2452,10 +2567,26 @@ function renderGrid(){
     prevIds = new Set();
     return;
   }
-  let list = apps.filter(appMatches);
-  if(APP_SORT === 'name') list = list.slice().sort((a,b) => a.name.localeCompare(b.name, 'zh'));
-  else if(APP_SORT === 'running') list = list.slice().sort((a,b) =>
+  const {roots, children} = buildAppTree(apps);
+  let parents = roots;
+  if(APP_SORT === 'name') parents = parents.slice().sort((a,b) => a.name.localeCompare(b.name, 'zh'));
+  else if(APP_SORT === 'running') parents = parents.slice().sort((a,b) =>
     ((b.running||b.profile_running)?1:0) - ((a.running||a.profile_running)?1:0));
+  const filtering = APP_FILTER !== 'all' || !!APP_QUERY;
+  const rows = [];
+  const list = [];
+  for(const p of parents){
+    const kids = children.get(p.id) || [];
+    const selfHit = appMatches(p);
+    const kidHits = kids.filter(appMatches);
+    if(!selfHit && !kidHits.length) continue;
+    const shownKids = selfHit ? kids : kidHits;
+    const collapsed = COLLAPSED_APPS.has(p.id) && !(filtering && kidHits.length);
+    rows.push(appCardHtml(p, {childCount: kids.length, collapsed}));
+    list.push(p);
+    if(collapsed) continue;
+    for(const k of shownKids){ rows.push(appCardHtml(k, {isChild: true})); list.push(k); }
+  }
   if(!list.length){
     grid.classList.toggle('is-empty', true);
     grid.innerHTML = `<div class="empty">
@@ -2473,62 +2604,7 @@ function renderGrid(){
   }
   grid.classList.remove('is-empty');
   const newIds = new Set(list.map(a => a.id));
-  grid.innerHTML = list.map(a => {
-    const kind = a.effective_kind;
-    const autoSuffix = a.kind==='auto' && (a.detected_kind==='electron'||a.detected_kind==='firefox') && a.evidence?.length
-      ? `（自动识别 ${a.evidence.length} 项特征）` : '';
-    const stackInfo = kind==='electron' && a.native_browser
-      ? { label:'Chromium', cls:'electron', title:'原生 Chromium 浏览器 · 环境变量 + --proxy-server 双注入' }
-      : kind==='electron'
-      ? { label:'Electron', cls:'electron', title:'Electron / Chromium · 环境变量 + --proxy-server 双注入' + autoSuffix }
-      : kind==='firefox'
-      ? { label:'Firefox', cls:'firefox', title:'Firefox / Gecko · 独立配置目录 + user.js 注入' + autoSuffix }
-      : { label:'通用', cls:'', title:'普通应用 · 环境变量注入' };
-    const stackTag = `<span class="stack-tag${stackInfo.cls?' '+stackInfo.cls:''}" title="${esc(stackInfo.title)}">${stackInfo.label}</span>`;
-
-    const isRunning = a.running || a.profile_running;
-    const statusParts = [];
-    if(!a.exists){
-      statusParts.push(`<span class="status-pill bad" title="文件不存在：${esc(a.exe)}">路径失效</span>`);
-    }
-    if(kind==='firefox'){
-      if(a.profile_running) statusParts.push('<span class="status-pill running" title="独立代理配置实例运行中"><span class="run-dot"></span>代理运行中</span>');
-      else if(a.running) statusParts.push('<span class="status-pill neutral" title="常规 Firefox 实例运行中，代理启动将使用独立配置目录互不干扰"><span class="run-dot"></span>常规运行中</span>');
-    }else if(a.running){
-      const runTip = kind==='electron' ? ' title="应用已在运行，单实例应用重新注入前需先关闭现有窗口"' : '';
-      statusParts.push(`<span class="status-pill running"${runTip}><span class="run-dot"></span>运行中</span>`);
-    }
-
-    const iconImg = appIconMarkup(a, true);
-    return `<div class="card${isRunning?' running':''}${a.exists?'':' invalid'}" data-id="${esc(a.id)}">
-      <div class="avatar" style="background:${colorOf(a.name)}">${iconImg}<span class="avatar-letter">${esc(initial(a.name))}</span></div>
-      <div class="card-main" title="${esc(a.exe)}">
-        <div class="card-head">
-          <div class="card-name">${esc(a.name)}</div>
-          ${stackTag}
-        </div>
-        ${a.note ? `<div class="card-note" title="${esc(a.note)}&#10;${esc(a.exe)}">${esc(a.note)}</div>` : ''}
-      </div>
-      <div class="card-status">${statusParts.join('')}</div>
-      <div class="card-actions">
-        <button class="btn-launch" type="button" data-act="launch" ${a.exists?'':'disabled title="路径无效，请先编辑修正"'}>
-          <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M4.5 2.8a.75.75 0 0 1 1.14-.64l8 5.2a.75.75 0 0 1 0 1.28l-8 5.2A.75.75 0 0 1 4.5 13.2V2.8Z"/></svg>
-          <span>启动</span>
-        </button>
-        <div class="card-secondary">
-          <button class="btn icon" type="button" data-act="preview" title="注入详情" aria-label="注入详情">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
-          </button>
-          <button class="btn icon" type="button" data-act="edit" title="编辑" aria-label="编辑">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/><path d="m15 5 4 4"/></svg>
-          </button>
-          <button class="btn icon danger" type="button" data-act="del" aria-label="删除 ${esc(a.name)}" title="删除">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2m3 0v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M10 11v6M14 11v6"/></svg>
-          </button>
-        </div>
-      </div>
-    </div>`;
-  }).join('');
+  grid.innerHTML = rows.join('');
   loadAppIcons(grid);
   prevIds = newIds;
 }
@@ -3175,6 +3251,16 @@ function eventMatches(e){
   }
   return true;
 }
+function rejectParentAppId(e){
+  const apps = (STATE && STATE.apps) || [];
+  const byId = new Map(apps.map(a => [a.id, a]));
+  for(const anc of (Array.isArray(e.ancestors) ? e.ancestors : [])){
+    if(!anc) continue;
+    const app = matchAppByProc(apps, anc.process_path, anc.process);
+    if(app) return appParentId(app, byId) || app.id;
+  }
+  return '';
+}
 function renderEvents(){
   const body = $('#eventsBody');
   const countEl = $('#eventsCount');
@@ -3207,7 +3293,8 @@ function renderEvents(){
   }
 
   const appPaths = new Set((STATE.apps || []).map(app => normalizedAppPath(app.resolved_exe || app.exe)));
-  const sig = JSON.stringify([EVENT_FILTER, EVENT_QUERY, events.length, filtered, [...appPaths]]);
+  const appMeta = (STATE.apps || []).map(a => [a.id, a.parent_id || '', normalizedAppPath(a.resolved_exe || a.exe)]);
+  const sig = JSON.stringify([EVENT_FILTER, EVENT_QUERY, events.length, filtered, appMeta]);
   if(sig === lastEventsSig) return;
   lastEventsSig = sig;
   if(!filtered.length){
@@ -3236,7 +3323,7 @@ function renderEvents(){
       ? `<button class="event-quick-btn" type="button" data-qhost="${esc(e.host)}" data-qact="${nextAct}" title="将 ${esc(e.host)} 设为${nextAct === 'DIRECT' ? '直连' : '走代理'}">${nextAct === 'DIRECT' ? '改直连' : '改代理'}</button>`
       : '';
     const addAppBtn = act === 'REJECT' && e.pid > 0 && e.process_path && !appPaths.has(normalizedAppPath(e.process_path))
-      ? `<button class="event-quick-btn" type="button" data-qapp-path="${esc(e.process_path)}" data-qapp-name="${esc(e.process || '')}" title="将此进程加入应用台">加入应用台</button>`
+      ? `<button class="event-quick-btn" type="button" data-qapp-path="${esc(e.process_path)}" data-qapp-name="${esc(e.process || '')}" data-qapp-parent="${esc(rejectParentAppId(e))}" title="将此进程加入应用台">加入应用台</button>`
       : '';
     return `<div class="event-row">
       <span class="event-time">${esc(e.time || '')}</span>
@@ -3359,7 +3446,19 @@ async function refresh(){
 }
 
 /* App Editor Modal */
-function openEditor(app, {fromRejection = false} = {}){
+function fillParentOptions(app, selectedId){
+  const sel = $('#fParent');
+  const {roots, children} = buildAppTree((STATE && STATE.apps) || []);
+  const selfId = app?.id ?? null;
+  const hasKids = !!(selfId && (children.get(selfId) || []).length);
+  const options = roots.filter(a => a.id !== selfId);
+  sel.innerHTML = '<option value="">无（顶层应用）</option>'
+    + options.map(a => `<option value="${esc(a.id)}">${esc(a.name)}</option>`).join('');
+  sel.value = !hasKids && options.some(a => a.id === selectedId) ? selectedId : '';
+  sel.disabled = hasKids;
+  $('#fParentHint').hidden = !hasKids;
+}
+function openEditor(app, {fromRejection = false, parentId = null} = {}){
   EDIT_ID = app?.id ?? null;
   EDIT_FROM_REJECTION = fromRejection;
   $('#editorTitle').textContent = EDIT_ID ? '编辑应用' : '添加应用';
@@ -3368,6 +3467,7 @@ function openEditor(app, {fromRejection = false} = {}){
   $('#fArgs').value = app ? (app.args||'') : '';
   $('#fKind').value = app ? (app.kind||'auto') : 'auto';
   $('#fAllowProxyChildren').checked = app?.allow_proxy_children === true;
+  fillParentOptions(app, parentId ?? rawParentId(app));
   $('#fNote').value = app ? (app.note||'') : '';
   $('#inspectBox').className = 'inspect';
   $('#inspectBox').textContent = '输入路径后自动识别网络栈类型';
@@ -3406,7 +3506,8 @@ async function saveEditor(){
   const body = {
     id: EDIT_ID, name: $('#fName').value.trim(), exe: $('#fExe').value.trim(),
     args: $('#fArgs').value.trim(), kind: $('#fKind').value, note: $('#fNote').value.trim(),
-    allow_proxy_children: $('#fAllowProxyChildren').checked
+    allow_proxy_children: $('#fAllowProxyChildren').checked,
+    parent_id: $('#fParent').value
   };
   if(EDIT_FROM_REJECTION) body.from_rejection = true;
   const editing = !!EDIT_ID;
@@ -3482,30 +3583,46 @@ async function preview(id){
   applyLogCollapse(false);
   toast('已把注入明细写到运行日志');
 }
+function appRestoreBody(app){
+  const body = {
+    id:app.id, name:app.name, exe:app.exe, args:app.args||'',
+    kind:app.kind||'auto', note:app.note||'', allow_proxy_children:app.allow_proxy_children===true
+  };
+  if(rawParentId(app)) body.parent_id = app.parent_id;
+  return body;
+}
 async function removeApp(id){
   const a = STATE.apps.find(x => x.id === id);
+  const kids = buildAppTree(STATE.apps).children.get(id) || [];
+  const kidText = kids.length ? `\n将同时移除 ${kids.length} 个子应用：${kids.map(k => k.name).join('、')}` : '';
   const yes = await askConfirm({
     title: '移除应用',
-    body: `确定从应用台移除「${a?a.name:id}」？\n只删配置，不会卸载程序。移除后可在提示中撤销。`,
+    body: `确定从应用台移除「${a?a.name:id}」？${kidText}\n只删配置，不会卸载程序。移除后可在提示中撤销。`,
     okText: '移除', danger: true
   });
   if(!yes) return;
   const r = await api('/api/app/delete', {id});
   if(!r.ok){ toast(r.error||'移除失败', {type:'err'}); log('移除失败: '+(r.error||''), 'err'); return; }
-  STATE = r.state; render(); log('已移除应用：'+(a?a.name:id), 'info');
-  const deletedApp = r.deleted_app || a;
-  if(deletedApp){
-    const restore = {
-      id:deletedApp.id, name:deletedApp.name, exe:deletedApp.exe, args:deletedApp.args||'',
-      kind:deletedApp.kind||'auto', note:deletedApp.note||'', allow_proxy_children:deletedApp.allow_proxy_children===true
-    };
-    toast(`已移除「${deletedApp.name}」`, {action:{label:'撤销', fn:async ()=>{
-      const rr = await api('/api/app/add', restore);
-      if(!rr.ok){ toast(rr.error||'撤销失败', {type:'err'}); return; }
-      STATE = rr.state; render();
-      log('已撤销移除：'+deletedApp.name, 'ok'); toast('已恢复「'+deletedApp.name+'」', {type:'ok'});
-    }}});
-  }
+  STATE = r.state; COLLAPSED_APPS.delete(id); saveCollapsedApps(); render();
+  log('已移除应用：'+(a?a.name:id), 'info');
+  const deletedApps = Array.isArray(r.deleted_apps) && r.deleted_apps.length
+    ? r.deleted_apps : [r.deleted_app || a].filter(Boolean);
+  if(!deletedApps.length) return;
+  const head = deletedApps[0];
+  const extra = deletedApps.length > 1 ? ` 及 ${deletedApps.length - 1} 个子应用` : '';
+  toast(`已移除「${head.name}」${extra}`, {action:{label:'撤销', fn:async ()=>{
+    let rr = null;
+    for(const app of deletedApps){
+      rr = await api('/api/app/add', appRestoreBody(app));
+      if(!rr.ok){
+        if(rr.state){ STATE = rr.state; render(); }
+        toast(rr.error||'撤销失败', {type:'err'});
+        return;
+      }
+    }
+    STATE = rr.state; render();
+    log('已撤销移除：'+head.name, 'ok'); toast('已恢复「'+head.name+'」'+extra, {type:'ok'});
+  }}});
 }
 
 /* Rules Page & Code Editor */
@@ -5109,6 +5226,11 @@ $('#appGrid').addEventListener('click', e => {
   else if(act==='preview') preview(id);
   else if(act==='edit') openEditor(STATE.apps.find(x => x.id === id));
   else if(act==='del') removeApp(id);
+  else if(act==='toggle-children'){
+    if(COLLAPSED_APPS.has(id)) COLLAPSED_APPS.delete(id); else COLLAPSED_APPS.add(id);
+    saveCollapsedApps();
+    renderGrid();
+  }
 });
 $('#btnAdd').onclick = () => openEditor(null);
 $('#btnCancel').onclick = closeEditor;
@@ -5245,7 +5367,7 @@ $('#eventsBody').addEventListener('click', async e => {
     openEditor({
       name: appBtn.dataset.qappName || appBtn.dataset.qappPath.split(/[\\/]/).pop(),
       exe: appBtn.dataset.qappPath,
-    }, {fromRejection:true});
+    }, {fromRejection:true, parentId: appBtn.dataset.qappParent || ''});
     return;
   }
   const btn = e.target.closest('button[data-qhost]');

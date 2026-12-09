@@ -18,3 +18,6 @@ __pycache__/
 Thumbs.db
 .vscode/
 .idea/
+
+# Local task specs and plans
+docs/superpowers/

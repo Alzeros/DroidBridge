@@ -634,7 +634,8 @@ def quick_add_rule(cfg: dict, host: str, action: str, kind: str = "") -> dict:
     }
 
 
-def _record_proxy_event(host, action, ok=True, error="", rule="", *, client: conn_tracker.TcpProcessOwner | None = None):
+def _record_proxy_event(host, action, ok=True, error="", rule="", *, client: conn_tracker.TcpProcessOwner | None = None,
+                        ancestors: list[dict] | None = None):
     event = {
         "time": time.strftime("%H:%M:%S"),
         "host": _normalize_target_host(host),
@@ -647,6 +648,11 @@ def _record_proxy_event(host, action, ok=True, error="", rule="", *, client: con
         event["rule"] = str(rule)
     if client is not None:
         event.update(pid=client.pid, process=client.name or Path(client.path).name, process_path=client.path)
+    if ancestors is not None:
+        event["ancestors"] = [
+            {"process": str(parent.get("process") or ""), "process_path": str(parent.get("process_path") or "")}
+            for parent in ancestors if isinstance(parent, dict)
+        ]
     with _proxy_events_lock:
         _proxy_events.insert(0, event)
         del _proxy_events[MAX_PROXY_EVENTS:]
@@ -1567,6 +1573,30 @@ def find_app(cfg, app_id):
     return None
 
 
+def _is_child_app(apps, app) -> bool:
+    parent_id = app.get("parent_id")
+    return (isinstance(parent_id, str) and parent_id != "" and parent_id != app.get("id")
+            and any(a.get("id") == parent_id for a in apps))
+
+
+def _validate_app_parent(apps, app_id, parent_id) -> str:
+    """Return a user-facing error, or "" when parent_id is acceptable for app_id."""
+    if parent_id is None or parent_id == "":
+        return ""
+    if not isinstance(parent_id, str):
+        return "所属应用参数无效"
+    if parent_id == app_id:
+        return "不能把应用设为自己的子应用"
+    parent = next((a for a in apps if a.get("id") == parent_id), None)
+    if parent is None:
+        return "所属应用不存在"
+    if _is_child_app(apps, parent):
+        return "所属应用本身是子应用，只支持一层归属"
+    if any(a.get("parent_id") == app_id and a.get("id") != app_id for a in apps):
+        return "该应用下已有子应用，不能再归属到其他应用"
+    return ""
+
+
 # ----------------------------------------------------------- native picker ----
 
 OFN_FILEMUSTEXIST = 0x00001000
@@ -2150,7 +2180,11 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     reason = "无法获取客户端进程路径"
                 else:
                     reason = "进程没有网关访问权限"
-                _record_proxy_event("", "REJECT", ok=False, error=reason, client=client)
+                parents = (
+                    _conn_registry.resolve_client_ancestors(client, verify=True)
+                    if client.pid > 0 and client.path else []
+                )
+                _record_proxy_event("", "REJECT", ok=False, error=reason, client=client, ancestors=parents)
             return
         self.owner_info = (client.pid, client.name, client.path, ancestors)
         super().handle()
@@ -3515,15 +3549,27 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json({"ok": False, "error": "子进程网关权限必须为布尔值"}, 400)
                     return
                 item["allow_proxy_children"] = allowed
+            has_parent = "parent_id" in body
+            parent_id = body.get("parent_id")
             already_registered = False
             with _config_lock:
                 cfg = load_config()
+                if has_parent:
+                    parent_error = _validate_app_parent(cfg["apps"], item["id"], parent_id)
+                    if parent_error:
+                        self.send_json({"ok": False, "error": parent_error}, 400)
+                        return
                 if path == "/api/app/update":
                     target = find_app(cfg, item["id"])
                     if not target:
                         self.send_json({"ok": False, "error": "找不到该应用"}, 404)
                         return
                     target.update(item)
+                    if has_parent:
+                        if parent_id:
+                            target["parent_id"] = parent_id
+                        else:
+                            target.pop("parent_id", None)
                 else:
                     if from_rejection:
                         exe = expand(item["exe"])
@@ -3533,6 +3579,8 @@ class Handler(BaseHTTPRequestHandler):
                         registered_paths = [expand(app["exe"]) for app in cfg["apps"] if app.get("exe")]
                         already_registered = _matches_app_path(exe, registered_paths)
                     if not already_registered:
+                        if has_parent and parent_id:
+                            item["parent_id"] = parent_id
                         cfg["apps"].append(item)
                 if not already_registered:
                     save_config(cfg)
@@ -3540,14 +3588,22 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/app/delete":
+            app_id = body.get("id")
             with _config_lock:
                 cfg = load_config()
-                deleted_app = find_app(cfg, body.get("id"))
-                before = len(cfg["apps"])
-                cfg["apps"] = [a for a in cfg["apps"] if a["id"] != body.get("id")]
-                save_config(cfg)
-                removed = before - len(cfg["apps"])
-            self.send_json({"ok": True, "removed": removed, "deleted_app": deleted_app, "state": make_state()})
+                deleted_app = find_app(cfg, app_id)
+                deleted_apps = []
+                if deleted_app:
+                    deleted_apps = [deleted_app] + [
+                        a for a in cfg["apps"] if a is not deleted_app and a.get("parent_id") == app_id
+                    ]
+                    removed_refs = {id(a) for a in deleted_apps}
+                    cfg["apps"] = [a for a in cfg["apps"] if id(a) not in removed_refs]
+                    save_config(cfg)
+            self.send_json({
+                "ok": True, "removed": len(deleted_apps), "deleted_app": deleted_app,
+                "deleted_apps": deleted_apps, "state": make_state(),
+            })
             return
 
         if path == "/api/app/firefox/sync":

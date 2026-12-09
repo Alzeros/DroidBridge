@@ -103,6 +103,25 @@ class RoutingTests(unittest.TestCase):
         finally:
             connection.close()
 
+    def api_post(self, path, body):
+        if not hasattr(self, "_api"):
+            desktop_client = patch.object(droidbridge.Handler, "_is_desktop_client", return_value=True)
+            desktop_client.start()
+            self.addCleanup(desktop_client.stop)
+            self._api = self.serve(ThreadingHTTPServer(("127.0.0.1", 0), droidbridge.Handler))
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{self._api.server_port}{path}",
+            data=json.dumps(body).encode("utf-8"),
+            headers={"X-DroidBridge-Token": droidbridge.API_TOKEN, "Content-Type": "application/json"},
+        )
+        try:
+            with opener.open(request, timeout=3) as response:
+                return response.status, json.load(response)
+        except urllib.error.HTTPError as error:
+            with error:
+                return error.code, json.load(error)
+
     def tunnel(self, client, reader, host, port):
         authority = f"{host}:{port}"
         client.sendall(f"CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n".encode())
@@ -140,6 +159,20 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(event["process"], unregistered_path.name)
         self.assertEqual(event["process_path"], str(unregistered_path))
         self.assertEqual(event["error"], "进程没有网关访问权限")
+
+    def test_rejected_events_record_the_verified_parent_chain(self):
+        helper = self.app_path.with_name("helper.exe")
+        self.client_owner = (5151, helper.name, str(helper))
+        self.client_ancestors = [{"pid": 1, "process": "unverified.exe", "process_path": "C:\\unverified.exe"}]
+        self.verified_ancestors = [
+            {"pid": 4242, "process": self.app_path.name, "process_path": str(self.app_path), "created_at": 7},
+        ]
+        with patch.object(droidbridge, "_proxy_events", []) as events:
+            self.assert_proxy_disconnects(b"CONNECT localhost:443 HTTP/1.1\r\nHost: localhost:443\r\n\r\n")
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0]["ancestors"], [
+                {"process": self.app_path.name, "process_path": str(self.app_path)},
+            ])
 
     def test_gateway_rejects_a_client_without_an_executable_path(self):
         self.client_owner = (5151, self.app_path.name, "")
@@ -194,6 +227,51 @@ class RoutingTests(unittest.TestCase):
         with rejected.exception as response:
             self.assertEqual(response.code, 400)
         self.assertEqual(len(droidbridge.load_config()["apps"]), 2)
+
+    def test_app_parent_is_validated_saved_and_cleared(self):
+        def app(app_id, **extra):
+            return {"id": app_id, "name": app_id, "exe": f"C:\\Apps\\{app_id}.exe", **extra}
+
+        def saved(app_id):
+            return next(a for a in droidbridge.load_config()["apps"] if a["id"] == app_id)
+
+        self.assertEqual(self.api_post("/api/app/add", app("helper", parent_id="browser"))[0], 200)
+        self.assertEqual(saved("helper")["parent_id"], "browser")
+        self.assertEqual(self.api_post("/api/app/add", app("other", parent_id=""))[0], 200)
+        self.assertNotIn("parent_id", saved("other"))
+
+        cases = [
+            (app("x1", parent_id=7), "所属应用参数无效"),
+            (app("x2", parent_id="x2"), "不能把应用设为自己的子应用"),
+            (app("x3", parent_id="missing"), "所属应用不存在"),
+            (app("x4", parent_id="helper"), "所属应用本身是子应用，只支持一层归属"),
+        ]
+        for body, message in cases:
+            with self.subTest(message=message):
+                status, result = self.api_post("/api/app/add", body)
+                self.assertEqual((status, result["error"]), (400, message))
+        status, result = self.api_post("/api/app/update", app("browser", exe=str(self.app_path), parent_id="other"))
+        self.assertEqual((status, result["error"]), (400, "该应用下已有子应用，不能再归属到其他应用"))
+        self.assertNotIn("parent_id", saved("browser"))
+
+        self.assertEqual(self.api_post("/api/app/update", app("helper"))[0], 200)
+        self.assertEqual(saved("helper")["parent_id"], "browser")
+        self.assertEqual(self.api_post("/api/app/update", app("helper", parent_id=""))[0], 200)
+        self.assertNotIn("parent_id", saved("helper"))
+        self.assertEqual([a["id"] for a in droidbridge.load_config()["apps"]], ["browser", "helper", "other"])
+
+    def test_deleting_a_parent_app_removes_its_children(self):
+        self.api_post("/api/app/add", {"id": "helper", "name": "Helper", "exe": "C:\\Apps\\helper.exe", "parent_id": "browser"})
+        self.api_post("/api/app/add", {"id": "other", "name": "Other", "exe": "C:\\Apps\\other.exe"})
+        status, result = self.api_post("/api/app/delete", {"id": "browser"})
+        self.assertEqual(status, 200)
+        self.assertEqual(result["removed"], 2)
+        self.assertEqual(result["deleted_app"]["id"], "browser")
+        self.assertEqual([a["id"] for a in result["deleted_apps"]], ["browser", "helper"])
+        self.assertEqual([a["id"] for a in droidbridge.load_config()["apps"]], ["other"])
+
+        status, result = self.api_post("/api/app/delete", {"id": "missing"})
+        self.assertEqual((status, result["removed"], result["deleted_apps"]), (200, 0, []))
 
     def test_gateway_inherits_access_from_an_opted_in_ancestor(self):
         self.client_owner = (5151, "helper.exe", str(self.app_path.with_name("helper.exe")))

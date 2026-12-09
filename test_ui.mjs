@@ -704,13 +704,19 @@ async function startServer() {
       const parsed = body ? JSON.parse(body) : {};
       requests.push({ path: url.pathname, body: parsed });
       let deletedApp = null;
+      let deletedApps = [];
       if (url.pathname === '/api/app/delete') {
         deletedApp = state.apps.find((app) => app.id === parsed.id) || null;
-        state.apps = state.apps.filter((app) => app.id !== parsed.id);
+        if (deletedApp) {
+          deletedApps = [deletedApp, ...state.apps.filter((app) => app !== deletedApp && app.parent_id === parsed.id)];
+          state.apps = state.apps.filter((app) => !deletedApps.includes(app));
+        }
       } else if (url.pathname === '/api/app/update') {
-        Object.assign(state.apps.find((app) => app.id === parsed.id), parsed);
+        const target = state.apps.find((app) => app.id === parsed.id);
+        Object.assign(target, parsed);
+        if (!parsed.parent_id) delete target.parent_id;
       } else {
-        state.apps.push({
+        const added = {
           id: parsed.id || `app_${Date.now()}`,
           name: parsed.name || '未命名应用',
           exe: parsed.exe || '',
@@ -725,9 +731,11 @@ async function startServer() {
           profile_running: false,
           detected_kind: 'generic',
           evidence: [],
-        });
+        };
+        if (parsed.parent_id) added.parent_id = parsed.parent_id;
+        state.apps.push(added);
       }
-      res.end(JSON.stringify({ ok: true, removed: 1, deleted_app: deletedApp, state }));
+      res.end(JSON.stringify({ ok: true, removed: deletedApps.length || 1, deleted_app: deletedApp, deleted_apps: deletedApps, state }));
       return;
     }
     if (url.pathname === '/api/quit') {
@@ -1343,6 +1351,93 @@ test('DroidBridge dashboard live chain, search, routing feed and undo', { timeou
     assert.equal(await browser.evaluate("document.querySelectorAll('#appGrid .card').length"), 2);
   });
 
+  await t.test('child apps nest under their parent, collapse, filter, edit, and cascade delete with undo', async () => {
+    const originalApps = state.apps.map((app) => ({ ...app }));
+    state.apps = [...state.apps, {
+      id: 'sample-child', name: '子进程助手', exe: 'C:\\Apps\\Example\\helper-bun.exe', args: '', kind: 'auto',
+      effective_kind: 'generic', exists: true, resolved_exe: 'C:\\Apps\\Example\\helper-bun.exe', running: true,
+      profile_running: false, note: '', detected_kind: 'generic', evidence: [], parent_id: 'sample-app',
+    }];
+    await browser.evaluate("localStorage.removeItem('droidbridge.collapsedApps'); refresh()");
+    await browser.waitFor("document.querySelectorAll('#appGrid .card').length === 3");
+    const layout = await browser.evaluate(`(() => {
+      const ids = [...document.querySelectorAll('#appGrid .card')].map((c) => c.dataset.id);
+      const parent = document.querySelector('#appGrid .card[data-id="sample-app"]');
+      const child = document.querySelector('#appGrid .card.child');
+      const toggle = parent.querySelector('[data-act="toggle-children"]');
+      return {
+        childAfterParent: ids.indexOf('sample-child') === ids.indexOf('sample-app') + 1,
+        childId: child.dataset.id,
+        childParent: child.dataset.parentId,
+        childHasLaunch: !!child.querySelector('[data-act="launch"]'),
+        childHasEdit: !!child.querySelector('[data-act="edit"]'),
+        childRunning: !!child.querySelector('.status-pill.running'),
+        toggleText: toggle.textContent.trim(),
+        expanded: toggle.getAttribute('aria-expanded'),
+        indented: child.querySelector('.avatar').getBoundingClientRect().left > parent.querySelector('.avatar').getBoundingClientRect().left,
+        actionsAligned: Math.abs(child.querySelector('.card-secondary').getBoundingClientRect().left
+          - parent.querySelector('.card-secondary').getBoundingClientRect().left) < 1,
+        allCount: document.querySelector('#nAll').textContent,
+      };
+    })()`);
+    assert.deepEqual(layout, {
+      childAfterParent: true, childId: 'sample-child', childParent: 'sample-app', childHasLaunch: false,
+      childHasEdit: true, childRunning: true, toggleText: '1 个子应用', expanded: 'true', indented: true,
+      actionsAligned: true, allCount: '3',
+    });
+
+    const toggleParent = "document.querySelector('#appGrid .card[data-id=\"sample-app\"] [data-act=\"toggle-children\"]').click()";
+    await browser.evaluate(toggleParent);
+    await browser.waitFor("document.querySelectorAll('#appGrid .card').length === 2");
+    assert.equal(await browser.evaluate("localStorage.getItem('droidbridge.collapsedApps')"), '["sample-app"]');
+    assert.equal(await browser.evaluate("document.querySelector('#appGrid .card[data-id=\"sample-app\"] [data-act=\"toggle-children\"]').getAttribute('aria-expanded')"), 'false');
+
+    await browser.evaluate(`(() => {
+      const input = document.querySelector('#appSearch');
+      input.value = '子进程助手';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    assert.deepEqual(await browser.evaluate("[...document.querySelectorAll('#appGrid .card')].map((c) => c.dataset.id)"), ['sample-app', 'sample-child']);
+    await browser.evaluate("document.querySelector('#btnSearchClear').click()");
+    assert.equal(await browser.evaluate("document.querySelectorAll('#appGrid .card').length"), 2);
+    await browser.evaluate(toggleParent);
+    await browser.waitFor("document.querySelectorAll('#appGrid .card').length === 3");
+
+    await browser.evaluate("document.querySelector('#appGrid .card.child [data-act=\"edit\"]').click()");
+    await browser.waitFor("document.querySelector('#editor').hidden === false");
+    const childEditor = await browser.evaluate(`({
+      value: document.querySelector('#fParent').value,
+      options: [...document.querySelectorAll('#fParent option')].map((o) => o.value),
+      disabled: document.querySelector('#fParent').disabled,
+    })`);
+    assert.deepEqual(childEditor, { value: 'sample-app', options: ['', 'sample-app', 'sample-app-no-note'], disabled: false });
+    await browser.evaluate("document.querySelector('#btnCancel').click()");
+    await browser.evaluate("document.querySelector('#appGrid .card[data-id=\"sample-app\"] [data-act=\"edit\"]').click()");
+    await browser.waitFor("document.querySelector('#editor').hidden === false");
+    assert.deepEqual(await browser.evaluate(`({
+      disabled: document.querySelector('#fParent').disabled,
+      hint: document.querySelector('#fParentHint').hidden,
+    })`), { disabled: true, hint: false });
+    await browser.evaluate("document.querySelector('#btnCancel').click()");
+
+    await browser.evaluate("document.querySelector('#appGrid .card[data-id=\"sample-app\"] [data-act=\"del\"]').click()");
+    await browser.waitFor("document.querySelector('#confirm').hidden === false");
+    assert.match(await browser.evaluate("document.querySelector('#confirmBody').textContent"), /将同时移除 1 个子应用：子进程助手/);
+    await browser.evaluate("document.querySelector('#confirmOk').click()");
+    await browser.waitFor("document.querySelectorAll('#appGrid .card').length === 1");
+    await browser.waitFor("!!document.querySelector('#toast button')");
+    assert.match(await browser.evaluate("document.querySelector('#toast span').textContent"), /及 1 个子应用/);
+    const addsBefore = requests.filter((r) => r.path === '/api/app/add').length;
+    await browser.evaluate("document.querySelector('#toast button').click()");
+    await browser.waitFor("document.querySelectorAll('#appGrid .card').length === 3");
+    const restored = requests.filter((r) => r.path === '/api/app/add').slice(addsBefore).map((r) => [r.body.id, r.body.parent_id]);
+    assert.deepEqual(restored, [['sample-app', undefined], ['sample-child', 'sample-app']]);
+
+    state.apps = originalApps;
+    await browser.evaluate('refresh()');
+    await browser.waitFor("document.querySelectorAll('#appGrid .card').length === 2");
+  });
+
   await t.test('traffic view defaults to routing, switches to logs, searches, renders >40 rows, quick-adds and clears', async () => {
     await browser.evaluate("document.querySelector('#btnJumpTraffic').click()");
     await browser.waitFor("document.querySelector('#viewTraffic').hidden === false");
@@ -1442,6 +1537,7 @@ test('DroidBridge dashboard live chain, search, routing feed and undo', { timeou
     const blockedEvent = {
       time: '14:03:12', host: '', action: 'REJECT', ok: false, pid: 5151,
       process: 'helper.exe', process_path: 'C:\\Apps\\Bin\\helper.exe', error: '进程没有网关访问权限',
+      ancestors: [{ process: 'app.exe', process_path: 'C:\\Apps\\Example\\app.exe' }],
     };
     state.proxy_events.unshift(blockedEvent);
     await browser.evaluate('refresh()');
@@ -1471,8 +1567,9 @@ test('DroidBridge dashboard live chain, search, routing feed and undo', { timeou
       exe: document.querySelector('#fExe').value,
       title: document.querySelector('#editorTitle').textContent,
       allowChildren: document.querySelector('#fAllowProxyChildren').checked,
+      parent: document.querySelector('#fParent').value,
     })`);
-    assert.deepEqual(appDraft, {name: 'helper.exe', exe: blockedEvent.process_path, title: '添加应用', allowChildren: false});
+    assert.deepEqual(appDraft, {name: 'helper.exe', exe: blockedEvent.process_path, title: '添加应用', allowChildren: false, parent: 'sample-app'});
     await browser.evaluate("document.querySelector('#btnCancel').click()");
     assert.equal(requests.filter(r => r.path === '/api/app/add').length, addRequestsBefore);
     await browser.evaluate(addFromEvent);
@@ -1482,6 +1579,7 @@ test('DroidBridge dashboard live chain, search, routing feed and undo', { timeou
     assert.equal(savedApp.exe, blockedEvent.process_path);
     assert.equal(savedApp.from_rejection, true);
     assert.equal(savedApp.allow_proxy_children, false);
+    assert.equal(savedApp.parent_id, 'sample-app');
     assert.equal(await browser.evaluate("document.querySelector('#eventsBody [data-qapp-path]') === null"), true);
     await browser.evaluate(`(() => {
       const input = document.querySelector('#eventSearch');
@@ -2336,7 +2434,7 @@ test('DroidBridge dashboard live chain, search, routing feed and undo', { timeou
       return { shown, fields };
     })()`);
     assert.equal(ffVisible.shown, true);
-    assert.deepEqual(ffVisible.fields, ['fName', 'fExe', 'fArgs', 'fKind', 'fAllowProxyChildren', 'fNote']);
+    assert.deepEqual(ffVisible.fields, ['fName', 'fExe', 'fArgs', 'fParent', 'fKind', 'fAllowProxyChildren', 'fNote']);
 
     const trayFooter = await browser.evaluate(`(() => {
       STATE.tray_active = true;
@@ -2384,7 +2482,7 @@ test('DroidBridge dashboard live chain, search, routing feed and undo', { timeou
       fields: [...document.querySelectorAll('#editor input, #editor select')].map((el) => el.id),
     }))()`);
     assert.equal(editor.hasAppBypass, false);
-    assert.deepEqual(editor.fields, ['fName', 'fExe', 'fArgs', 'fKind', 'fAllowProxyChildren', 'fNote']);
+    assert.deepEqual(editor.fields, ['fName', 'fExe', 'fArgs', 'fParent', 'fKind', 'fAllowProxyChildren', 'fNote']);
     assert.equal(await browser.evaluate("document.querySelector('#fAllowProxyChildren').checked"), false);
     await browser.evaluate("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))");
     assert.equal(await browser.evaluate("document.querySelector('#editor').hidden"), true);
