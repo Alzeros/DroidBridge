@@ -64,6 +64,16 @@ Python 纯标准库实现，零第三方依赖。
 
 ---
 
+## 开发与测试
+
+- Python 测试：`python -m unittest -v test_routing test_adb test_scrcpy test_connections test_local_security`
+- 界面测试：`node --test test_ui.mjs`
+- 完整测试：双击 `test_droidbridge.bat`
+
+启动异常日志保存在 `%LOCALAPPDATA%\DroidBridge\droidbridge_error.log`（非 Windows 下使用对应的用户数据目录）。运行时诊断日志保存在同一目录的 `droidbridge_runtime.log`。
+
+---
+
 ## 目录说明
 
 | 文件 | 说明 |
@@ -73,6 +83,7 @@ Python 纯标准库实现，零第三方依赖。
 | `config.example.json` | 默认配置模板（首次运行会自动生成本地 `config.json`） |
 | `rules.example.yaml` | Clash 风格规则模板（首次运行会生成本地 `rules.yaml`） |
 | `test_routing.py` / `test_adb.py` | 分流规则与 ADB 辅助模块的单元测试 |
+| `test_droidbridge.bat` | 一键执行语法检查、Python 测试和界面测试 |
 | `droidbridge.ico` / `.png` / `.svg` | 应用图标资源 |
 | `vendor/` | 内置预置依赖：`platform-tools/`（最小 Windows `adb` 运行文件）与 `scrcpy-server` |
 | `launch_droidbridge.vbs` / `.bat` | 静默启动脚本 |

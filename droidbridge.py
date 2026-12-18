@@ -157,6 +157,52 @@ _proxy_error = ""
 _last_proxy_activity = 0.0
 _tray = None
 _ui_url = ""
+_runtime_diagnostic_lock = threading.Lock()
+_runtime_diagnostic_last: dict[tuple[str, str], float] = {}
+RUNTIME_LOG_MAX_BYTES = 1024 * 1024
+RUNTIME_LOG_RATE_LIMIT_SECONDS = 60.0
+RUNTIME_LOG_RATE_LIMIT_KEYS = 256
+
+
+def append_runtime_diagnostic(source: str, exc: BaseException) -> None:
+    """Append non-fatal runtime failures that would otherwise be invisible."""
+    now = time.monotonic()
+    detail = str(exc)
+    key = (source, f"{type(exc).__name__}:{detail[:512]}")
+    with _runtime_diagnostic_lock:
+        expired = [
+            item for item, timestamp in _runtime_diagnostic_last.items()
+            if now - timestamp >= RUNTIME_LOG_RATE_LIMIT_SECONDS
+        ]
+        for item in expired:
+            del _runtime_diagnostic_last[item]
+        previous = _runtime_diagnostic_last.get(key)
+        if previous is not None and now - previous < RUNTIME_LOG_RATE_LIMIT_SECONDS:
+            return
+        if key not in _runtime_diagnostic_last and len(_runtime_diagnostic_last) >= RUNTIME_LOG_RATE_LIMIT_KEYS:
+            oldest = min(_runtime_diagnostic_last, key=_runtime_diagnostic_last.get)
+            del _runtime_diagnostic_last[oldest]
+        try:
+            USER_DATA_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+            log_path = USER_DATA_DIR / "droidbridge_runtime.log"
+            line = (
+                f"{time.strftime('%Y-%m-%d %H:%M:%S')} [{source}] "
+                f"{type(exc).__name__}: {detail[:2000]}\n"
+            )
+            with log_path.open("a", encoding="utf-8") as log:
+                log.write(line)
+            _runtime_diagnostic_last[key] = now
+            if log_path.stat().st_size > RUNTIME_LOG_MAX_BYTES:
+                keep_bytes = RUNTIME_LOG_MAX_BYTES // 2
+                with log_path.open("rb") as log:
+                    log.seek(max(0, log_path.stat().st_size - keep_bytes))
+                    tail = log.read()
+                first_line_end = tail.find(b"\n")
+                tail = tail[first_line_end + 1:] if first_line_end >= 0 else b""
+                with log_path.open("wb") as log:
+                    log.write(tail)
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------- config ----
@@ -1073,7 +1119,8 @@ def running_lines(exe: str):
         )
         text = res.stdout.decode("gbk", errors="ignore")
         return [ln for ln in text.splitlines() if name.lower() in ln.lower()]
-    except Exception:
+    except Exception as exc:
+        append_runtime_diagnostic("tasklist", exc)
         return []
 
 
@@ -3200,7 +3247,7 @@ class Handler(BaseHTTPRequestHandler):
             except scrcpy_bridge.ScrcpyError as exc:
                 self.send_json({"ok": False, "error": str(exc)}, 400)
                 return
-            self.send_json({"ok": True, "status": st})
+            self.send_json({"ok": True, "status": st, "warning": st.get("warning", "")})
             return
 
         if path == "/api/phone/stop":
@@ -3278,6 +3325,7 @@ class Handler(BaseHTTPRequestHandler):
                 "window_url": win_url,
                 "focused_existing": focused,
                 "window_error": window_error,
+                "warning": st.get("warning", ""),
                 "win_w": win_w,
                 "win_h": win_h,
             })
@@ -4403,8 +4451,8 @@ def idle_watchdog(timeout=180):
             apps = load_config().get("apps", [])
             if any(running_lines(expand(a["exe"])) for a in apps):
                 continue
-        except Exception:
-            pass
+        except Exception as exc:
+            append_runtime_diagnostic("idle-watchdog", exc)
         if _server:
             threading.Thread(target=_server.shutdown, daemon=True).start()
             return
@@ -4468,10 +4516,12 @@ if __name__ == "__main__":
     try:
         main()
     except Exception as exc:
-        # pythonw.exe has no console: make startup failures visible on disk.
+        # pythonw.exe has no console: keep startup failures in a per-user,
+        # writable location instead of the potentially read-only project directory.
         import traceback
         try:
-            (ROOT / "droidbridge_error.log").write_text(
+            USER_DATA_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+            (USER_DATA_DIR / "droidbridge_error.log").write_text(
                 time.strftime("%Y-%m-%d %H:%M:%S") + "\n" + traceback.format_exc(),
                 encoding="utf-8",
             )

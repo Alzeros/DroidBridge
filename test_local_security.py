@@ -116,6 +116,32 @@ class ActivationTests(unittest.TestCase):
 
 
 class LocalConfigTests(unittest.TestCase):
+    def test_runtime_diagnostics_log_first_error_rotate_cleanly_and_bound_keys(self):
+        import droidbridge
+
+        with tempfile.TemporaryDirectory() as directory:
+            data_dir = Path(directory)
+            log_path = data_dir / "droidbridge_runtime.log"
+            with (
+                patch.object(droidbridge, "USER_DATA_DIR", data_dir),
+                patch.object(droidbridge, "_runtime_diagnostic_last", {}),
+                patch.object(droidbridge, "RUNTIME_LOG_MAX_BYTES", 256),
+                patch.object(droidbridge, "RUNTIME_LOG_RATE_LIMIT_KEYS", 2),
+                patch.object(droidbridge.time, "monotonic", return_value=1.0),
+            ):
+                droidbridge.append_runtime_diagnostic("test", RuntimeError("首次错误"))
+                droidbridge.append_runtime_diagnostic("test", RuntimeError("首次错误"))
+                self.assertEqual(log_path.read_text(encoding="utf-8").count("首次错误"), 1)
+
+                log_path.write_text("诊断记录\n" * 60, encoding="utf-8")
+                droidbridge.append_runtime_diagnostic("test", RuntimeError("触发截断"))
+                self.assertLessEqual(log_path.stat().st_size, 256)
+                self.assertIn("触发截断", log_path.read_text(encoding="utf-8"))
+
+                droidbridge.append_runtime_diagnostic("test", RuntimeError("错误二"))
+                droidbridge.append_runtime_diagnostic("test", RuntimeError("错误三"))
+                self.assertLessEqual(len(droidbridge._runtime_diagnostic_last), 2)
+
     def test_migrates_legacy_config_and_external_rules_once(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

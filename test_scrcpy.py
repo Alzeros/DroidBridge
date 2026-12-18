@@ -4,6 +4,7 @@ import json
 import os
 import socket
 import struct
+import subprocess
 import tempfile
 import threading
 import time
@@ -57,6 +58,49 @@ def _read_server_ws_frame(sock: socket.socket) -> tuple[bool, int, bytes]:
 
 
 class ScrcpyBinaryAndProtocolTests(unittest.TestCase):
+    def test_scrcpy_session_close_returns_forward_cleanup_error(self):
+        class FailingAdb:
+            serial = "FAKE-DEV-1"
+
+            def run(self, args, timeout=None):
+                return 1, "", "adb cleanup failed"
+
+        session = scrcpy_bridge.ScrcpySession(
+            adb=FailingAdb(),
+            serial="FAKE-DEV-1",
+            quality="1080",
+            max_fps=60,
+            server_path=scrcpy_bridge.DEFAULT_SERVER_PATH,
+            popen_fn=subprocess.Popen,
+            socket_factory=socket.create_connection,
+            handshake_timeout=8.0,
+            on_video_packet=lambda *_args: None,
+            on_terminated=lambda *_args: None,
+        )
+        session.local_port = 54321
+        error = session.close()
+        self.assertEqual(error, "清理投屏端口转发失败：adb cleanup failed")
+
+    def test_scrcpy_session_close_ignores_already_removed_forward(self):
+        class UnpluggedAdb:
+            def run(self, args, timeout=None):
+                return 1, "", "adb.exe: error: listener 'tcp:54321' not found"
+
+        session = scrcpy_bridge.ScrcpySession(
+            adb=UnpluggedAdb(),
+            serial="FAKE-DEV-1",
+            quality="1080",
+            max_fps=60,
+            server_path=scrcpy_bridge.DEFAULT_SERVER_PATH,
+            popen_fn=subprocess.Popen,
+            socket_factory=socket.create_connection,
+            handshake_timeout=8.0,
+            on_video_packet=lambda *_args: None,
+            on_terminated=lambda *_args: None,
+        )
+        session.local_port = 54321
+        self.assertEqual(session.close(), "")
+
     def test_bundled_scrcpy_server_verifies_sha256(self):
         verified = scrcpy_bridge.verify_server_binary()
         self.assertTrue(verified.is_file())
@@ -458,6 +502,56 @@ class _BytesReader:
 
 
 class PhoneMirrorManagerLifecycleTests(unittest.TestCase):
+    def test_stop_exposes_forward_cleanup_error_in_status(self):
+        manager = scrcpy_bridge.PhoneMirrorManager(adb_factory=lambda _cfg: None)
+
+        class FailingSession:
+            def close(self):
+                return "清理投屏端口转发失败：adb cleanup failed"
+
+        manager._slots["main"].session = FailingSession()
+        status = manager.stop()
+
+        self.assertFalse(status["running"])
+        self.assertEqual(status["error"], "清理投屏端口转发失败：adb cleanup failed")
+
+    def test_start_reports_replaced_session_cleanup_error_as_one_off_warning(self):
+        p1, _c1, stop1, _r1 = self._start_fake_scrcpy_server()
+        p2, _c2, stop2, _r2 = self._start_fake_scrcpy_server()
+        ports = iter([p1, p2])
+
+        class _CleanupFailAdb(_FakeAdbTool):
+            def run(self, args, timeout=None):
+                args = list(args)
+                if "forward" in args and "--remove" in args:
+                    return 1, "", "adb cleanup failed"
+                if "forward" in args and "tcp:0" in args:
+                    p = next(ports)
+                    self.forwards[f"tcp:{p}"] = args[-1]
+                    return 0, f"{p}\n", ""
+                return super().run(args, timeout=timeout)
+
+        fake_adb = _CleanupFailAdb(forward_port=p1)
+        procs = iter([_FakeProc(), _FakeProc()])
+        manager = scrcpy_bridge.PhoneMirrorManager(
+            adb_factory=lambda _cfg: fake_adb,
+            popen_fn=lambda *a, **kw: next(procs),
+        )
+        try:
+            self.assertTrue(manager.start({}, quality="1080", max_fps=60)["running"])
+            st = manager.start({}, quality="720", max_fps=60)
+            self.assertTrue(st["running"])
+            self.assertEqual(st["error"], "")
+            self.assertEqual(st["warning"], "清理投屏端口转发失败：adb cleanup failed")
+
+            # Later status snapshots must not carry the stale warning
+            self.assertEqual(manager.status()["error"], "")
+            self.assertNotIn("warning", manager.status())
+        finally:
+            stop1.set()
+            stop2.set()
+            manager.shutdown()
+
     def _start_fake_scrcpy_server(self):
         listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         listener.bind(("127.0.0.1", 0))

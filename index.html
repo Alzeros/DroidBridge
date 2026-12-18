@@ -4777,7 +4777,7 @@ async function openPhoneAppWindow(pkg, name, presetOverride){
       refresh();
       return;
     }
-    toast(r.focused_existing ? `已切换到 ${name || pkg} 窗口` : `已在独立窗口打开 ${name || pkg}`, {type:'ok'});
+    if(!showStartWarning(r)) toast(r.focused_existing ? `已切换到 ${name || pkg} 窗口` : `已在独立窗口打开 ${name || pkg}`, {type:'ok'});
     log(`独立窗口打开手机应用：${name || pkg} (${pkg} · ${preset})`, 'ok');
     refresh();
   }catch(e){
@@ -5075,6 +5075,12 @@ async function loadPhoneStatus(){
     if(r && r.ok) applyPhoneStatus(r);
   }catch(e){}
 }
+function showStartWarning(r){
+  if(!r || !r.warning) return false;
+  toast(r.warning, {type:'warn', duration:6000});
+  log(r.warning, 'warn');
+  return true;
+}
 async function startPhoneMirror(overrideOpts){
   if(PHONE_BUSY) return;
   if(!hasWebCodecs()){
@@ -5101,7 +5107,7 @@ async function startPhoneMirror(overrideOpts){
     if(r.status) applyPhoneStatus(r.status);
     connectPhoneWs();
     loadPhoneDeviceInfo();
-    toast('已连接手机屏幕', {type:'ok'});
+    toast(r.warning || '已连接手机屏幕', {type: r.warning ? 'warn' : 'ok', duration: r.warning ? 6000 : 2400});
     log(`手机屏幕已连接：${PHONE_STATUS.device_name || PHONE_STATUS.serial}（${PHONE_STATUS.width}×${PHONE_STATUS.height}）`, 'ok');
   }catch(e){
     PHONE_STATUS.error = '连接手机屏幕失败: ' + e;
@@ -5857,7 +5863,7 @@ async function switchPopoutPreset(newPreset){
     }
     destroyPhoneDecoder();
     if(r.status) applyPhoneStatus(r.status);
-    toast(`已切换至 ${VD_PRESET_LABELS[newPreset] || newPreset}`, {type:'ok'});
+    if(!showStartWarning(r)) toast(`已切换至 ${VD_PRESET_LABELS[newPreset] || newPreset}`, {type:'ok'});
     await fitPopoutWindowToScreen(r.win_w, r.win_h);
   }catch(e){
     if(sel) sel.value = prevPreset;
@@ -5898,7 +5904,7 @@ async function matchPopoutWindowResolution(){
     }
     destroyPhoneDecoder();
     if(r.status) applyPhoneStatus(r.status);
-    toast(`已匹配当前窗口 1:1 像素（${physW}×${physH}）`, {type:'ok'});
+    if(!showStartWarning(r)) toast(`已匹配当前窗口 1:1 像素（${physW}×${physH}）`, {type:'ok'});
   }catch(e){
     toast('匹配窗口分辨率失败: ' + e, {type:'err'});
   }finally{

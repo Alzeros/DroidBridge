@@ -1122,9 +1122,12 @@ class ScrcpySession:
                 error_msg = detail or (str(exc) if isinstance(exc, ScrcpyError) else "手机投屏连接已断开")
         finally:
             was_stopping = self._stopping
-            self.close()
+            cleanup_error = self.close()
             if not was_stopping:
-                self._on_terminated(self, error_msg or "手机投屏连接已断开")
+                reason = error_msg or "手机投屏连接已断开"
+                if cleanup_error:
+                    reason += f"；{cleanup_error}"
+                self._on_terminated(self, reason)
 
     def _control_drain_loop(self):
         sock = self._control_sock
@@ -1148,10 +1151,10 @@ class ScrcpySession:
         except (EOFError, OSError, ScrcpyError):
             pass
 
-    def close(self):
+    def close(self) -> str:
         with self._state_lock:
             if self._closed:
-                return
+                return ""
             self._stopping = True
             should_restore_power = self.screen_off
             self.screen_off = False
@@ -1205,12 +1208,18 @@ class ScrcpySession:
                     except Exception:
                         pass
 
+        cleanup_error = ""
         # Remove ONLY our allocated tcp:<port> forward; preserve existing proxy forwards
         if port is not None:
             try:
-                self.adb.run(["-s", self.serial, "forward", "--remove", f"tcp:{port}"])
-            except Exception:
-                pass
+                code, out, err = self.adb.run(["-s", self.serial, "forward", "--remove", f"tcp:{port}"])
+                # An unplugged device drops its forwards, so adb reports "not found"
+                if code != 0 and "not found" not in (err + out).lower():
+                    detail = (err or out).strip() or f"exit {code}"
+                    cleanup_error = f"清理投屏端口转发失败：{detail}"
+            except Exception as exc:
+                cleanup_error = f"清理投屏端口转发失败：{exc}"
+        return cleanup_error
 
 
 class _SessionSlot:
@@ -1463,8 +1472,7 @@ class PhoneMirrorManager:
             slot.app_name = str(app_name or "").strip() or pkg
             slot.last_error = ""
 
-        if old_session is not None:
-            old_session.close()
+        cleanup_error = old_session.close() if old_session is not None else ""
 
         session = ScrcpySession(
             adb=adb,
@@ -1492,7 +1500,7 @@ class PhoneMirrorManager:
             with self._lock:
                 slot = self._get_slot(sid, create=True)
                 slot.starting = False
-                slot.last_error = str(exc)
+                slot.last_error = "；".join(part for part in (cleanup_error, str(exc)) if part)
             self._broadcast_status(sid, notify_main=True)
             raise
 
@@ -1500,13 +1508,16 @@ class PhoneMirrorManager:
             slot = self._get_slot(sid, create=True)
             slot.session = session
             slot.starting = False
-            slot.last_error = ""
             clients = list(slot.clients)
 
         self._broadcast_status(sid, notify_main=True)
         if clients:
             session.reset_video()
-        return self.status(sid)
+        status = self.status(sid)
+        # Cleanup failure of the replaced session is not an error of the new one
+        if cleanup_error:
+            status["warning"] = cleanup_error
+        return status
 
     def stop(self, session_id: str = "main") -> dict:
         sid = str(session_id or "main").strip() or "main"
@@ -1519,12 +1530,18 @@ class PhoneMirrorManager:
             slot.session = None
             slot.last_error = ""
         if sess is not None:
-            sess.close()
+            cleanup_error = sess.close()
+            if cleanup_error:
+                with self._lock:
+                    slot = self._slots.get(sid)
+                    if slot is not None:
+                        slot.last_error = cleanup_error
         self._broadcast_status(sid, notify_main=True)
         if sid != "main":
             with self._lock:
                 cur_slot = self._slots.get(sid)
-                if cur_slot is not None and cur_slot.session is None and not cur_slot.clients and not cur_slot.starting:
+                if (cur_slot is not None and cur_slot.session is None and not cur_slot.clients
+                        and not cur_slot.starting and not cur_slot.last_error):
                     self._slots.pop(sid, None)
         return self.status(sid)
 
