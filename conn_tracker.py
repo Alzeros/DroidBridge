@@ -438,6 +438,8 @@ class _ProcessTrafficStats:
         "ancestors",
         "tx_bytes",
         "rx_bytes",
+        "tx_by_action",
+        "rx_by_action",
         "conn_count",
         "last_seen_at",
         "last_seen_time",
@@ -456,6 +458,9 @@ class _ProcessTrafficStats:
         ]
         self.tx_bytes = 0
         self.rx_bytes = 0
+        # Rejected requests never reach a registered connection, so only PROXY/DIRECT carry bytes
+        self.tx_by_action = {"PROXY": 0, "DIRECT": 0}
+        self.rx_by_action = {"PROXY": 0, "DIRECT": 0}
         self.conn_count = 0
         self.last_seen_at = now_wall
         self.last_seen_time = time.strftime("%H:%M:%S", time.localtime(now_wall))
@@ -469,6 +474,8 @@ class _ProcessTrafficStats:
             "ancestors": [dict(a) for a in self.ancestors],
             "tx_bytes": self.tx_bytes,
             "rx_bytes": self.rx_bytes,
+            "tx_by_action": dict(self.tx_by_action),
+            "rx_by_action": dict(self.rx_by_action),
             "tx_bps": tx_bps,
             "rx_bps": rx_bps,
             "conn_count": self.conn_count,
@@ -717,7 +724,7 @@ class ConnectionRegistry:
         self._stats_since = time.strftime("%H:%M:%S", time.localtime(time.time()))
         self._proc_stats: dict[tuple, _ProcessTrafficStats] = {}
 
-    def _record_bytes(self, proc_key: tuple, tx: int, rx: int, now_mono: float):
+    def _record_bytes(self, proc_key: tuple, tx: int, rx: int, now_mono: float, action: str = ""):
         now_wall = time.time()
         with self._lock:
             self._cum_tx += tx
@@ -727,6 +734,9 @@ class ConnectionRegistry:
             if stat is not None:
                 stat.tx_bytes += tx
                 stat.rx_bytes += rx
+                if action in stat.tx_by_action:
+                    stat.tx_by_action[action] += tx
+                    stat.rx_by_action[action] += rx
                 stat.rate.add(tx, rx, now_mono)
                 stat.last_seen_at = now_wall
                 stat.last_seen_time = time.strftime("%H:%M:%S", time.localtime(now_wall))
@@ -823,7 +833,7 @@ class ConnectionRegistry:
                 process=proc_name,
                 process_path=proc_path,
                 ancestors=ancestors,
-                on_bytes=lambda tx, rx, now, pk=proc_key: self._record_bytes(pk, tx, rx, now),
+                on_bytes=lambda tx, rx, now, pk=proc_key, act=action: self._record_bytes(pk, tx, rx, now, act),
                 lock=self._lock,
                 left_sock=left_sock,
                 right_sock=right_sock,
@@ -899,6 +909,8 @@ class ConnectionRegistry:
                 else:
                     stat.tx_bytes = 0
                     stat.rx_bytes = 0
+                    stat.tx_by_action = {"PROXY": 0, "DIRECT": 0}
+                    stat.rx_by_action = {"PROXY": 0, "DIRECT": 0}
                     stat.conn_count = active_counts[pk]
                     stat.last_seen_at = now_wall
                     stat.last_seen_time = self._stats_since

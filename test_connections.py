@@ -204,6 +204,9 @@ class ConnectionTrackerUnitTests(unittest.TestCase):
             self.assertEqual(after_close["process_stats"][0]["tx_bytes"], 640)
             self.assertEqual(after_close["process_stats"][0]["rx_bytes"], 2304)
             self.assertEqual(after_close["process_stats"][0]["conn_count"], 2)
+            # Traffic is split per action so the PROXY/DIRECT filters can scope cumulative stats
+            self.assertEqual(after_close["process_stats"][0]["tx_by_action"], {"PROXY": 512, "DIRECT": 128})
+            self.assertEqual(after_close["process_stats"][0]["rx_by_action"], {"PROXY": 2048, "DIRECT": 256})
             self.assertGreater(after_close["rx_bps"], 0)
             # Reset cumulative stats clears history and zeroes counters
             reg.reset_stats()

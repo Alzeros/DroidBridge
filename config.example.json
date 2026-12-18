@@ -7,14 +7,5 @@
     "rules_file": "rules.yaml",
     "enabled": true
   },
-  "apps": [
-    {
-      "id": "antigravity",
-      "name": "Antigravity",
-      "exe": "%LOCALAPPDATA%\\Programs\\antigravity\\Antigravity.exe",
-      "args": "",
-      "kind": "auto",
-      "note": "Google AI IDE (Electron + Node sidecar)"
-    }
-  ]
+  "apps": []
 }

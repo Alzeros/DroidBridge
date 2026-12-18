@@ -77,16 +77,7 @@ DEFAULT_CONFIG = {
         "rules_file": "rules.yaml",
         "enabled": True,
     },
-    "apps": [
-        {
-            "id": "antigravity",
-            "name": "Antigravity",
-            "exe": "%LOCALAPPDATA%\\Programs\\antigravity\\Antigravity.exe",
-            "args": "",
-            "kind": "auto",
-            "note": "Google AI IDE (Electron + Node sidecar)",
-        }
-    ],
+    "apps": [],
     "phone_apps": [],
 }
 

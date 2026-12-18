@@ -528,6 +528,42 @@
   .conn-group-static{display:flex;align-items:center;gap:8px;min-width:0;flex:1}
   .conn-group-body{padding:2px 13px 6px}
   .conn-group.collapsed .conn-group-body{display:none}
+  .app-stat-row{
+    display:grid;grid-template-columns:minmax(0,1fr) auto;gap:var(--space-3);align-items:center;
+    padding:10px 13px;border-bottom:1px solid hsl(var(--line));
+  }
+  .app-stat-row:last-child{border-bottom:0}
+  .app-stat-main{display:flex;flex-direction:column;gap:7px;min-width:0;width:100%}
+  .app-stat-head{display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap}
+  .app-stat-bar{
+    display:flex;height:6px;border-radius:3px;overflow:hidden;background:hsl(var(--surface));
+    border:1px solid hsl(var(--line));
+  }
+  .app-stat-bar i{display:block;height:100%;min-width:0}
+  .app-stat-bar .seg-proxy{background:hsl(var(--primary))}
+  .app-stat-bar .seg-direct{background:hsl(var(--teal))}
+  .app-stat-legend .seg-proxy{background:hsl(var(--primary))}
+  .app-stat-legend .seg-direct{background:hsl(var(--teal))}
+  .app-stat-legend{
+    display:flex;align-items:center;gap:14px;flex-wrap:wrap;
+    font:11.5px/1.4 ui-monospace,Consolas,"Cascadia Code",monospace;color:hsl(var(--muted));
+    font-variant-numeric:tabular-nums;
+  }
+  .app-stat-legend b{display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:5px;vertical-align:middle}
+  .app-stat-side{
+    display:flex;align-items:center;gap:12px;flex:none;flex-wrap:wrap;justify-content:flex-end;
+    font:11.5px/1.4 ui-monospace,Consolas,"Cascadia Code",monospace;color:hsl(var(--muted));
+    font-variant-numeric:tabular-nums;text-align:right;
+  }
+  .app-stat-total{font-size:12.5px;font-weight:700;color:hsl(var(--text))}
+  .app-stat-pct{min-width:44px;color:hsl(var(--muted))}
+  .app-stat-pct{min-width:44px}
+  .app-stat-detail{padding:2px 13px 8px}
+  .app-stat-toggle{
+    width:100%;border:0;border-left:0;border-right:0;border-top:0;background:transparent;color:inherit;
+    cursor:pointer;text-align:left;font-family:inherit;
+  }
+  .app-stat-toggle:hover{background:hsl(var(--surface-soft) / .6)}
   .conn-row{
     display:grid;grid-template-columns:minmax(0,1fr) auto;gap:var(--space-3);align-items:center;
     padding:9px 0;border-bottom:1px dashed hsl(var(--line));font-size:var(--text-sm);
@@ -1327,6 +1363,7 @@
           <div class="conn-mode-seg" role="group" aria-label="连接状态">
             <button class="conn-mode-btn active" id="btnConnViewActive" type="button" data-cview="active" aria-pressed="true">活跃</button>
             <button class="conn-mode-btn" type="button" data-cview="ended" aria-pressed="false">已结束</button>
+            <button class="conn-mode-btn" type="button" data-cview="apps" aria-pressed="false">应用流量</button>
           </div>
           <div class="search event-search">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
@@ -1712,7 +1749,7 @@
 <div class="modal-mask" id="editor" hidden>
   <div class="modal">
     <h3 id="editorTitle">添加应用</h3>
-    <label>应用名称<input id="fName" placeholder="Antigravity"></label>
+    <label>应用名称<input id="fName" placeholder="我的应用"></label>
     <label>可执行文件完整路径
       <div class="input-row">
         <input id="fExe" placeholder="%LOCALAPPDATA%\Programs\...\App.exe">
@@ -2938,6 +2975,8 @@ function buildAppCumulativeStats(){
         conn_count: 0,
         last_seen_time: '',
         childProcs: new Set(),
+        txByAction: {PROXY: 0, DIRECT: 0},
+        rxByAction: {PROXY: 0, DIRECT: 0},
       };
       map.set(attr.key, rec);
     }
@@ -2948,8 +2987,19 @@ function buildAppCumulativeStats(){
     rec.conn_count += Number(p.conn_count || 0);
     if(p.last_seen_time && p.last_seen_time > rec.last_seen_time) rec.last_seen_time = p.last_seen_time;
     if(attr.isChild && attr.ownProc) rec.childProcs.add(attr.ownProc);
+    // Snapshots from an older backend lack the per-action split; the totals stay correct, only the bar degrades
+    for(const act of ['PROXY', 'DIRECT']){
+      const splitTx = p.tx_by_action && p.tx_by_action[act];
+      const splitRx = p.rx_by_action && p.rx_by_action[act];
+      if(Number.isFinite(splitTx)) rec.txByAction[act] += Number(splitTx);
+      if(Number.isFinite(splitRx)) rec.rxByAction[act] += Number(splitRx);
+    }
   }
   return map;
+}
+function appStatTraffic(st, action){
+  if(action === 'all') return {tx: st.tx, rx: st.rx};
+  return {tx: st.txByAction[action] || 0, rx: st.rxByAction[action] || 0};
 }
 function syncConnAppFilterOptions(list, appStats){
   const sel = $('#connAppFilter');
@@ -2972,6 +3022,11 @@ function syncConnAppFilterOptions(list, appStats){
     for(const st of appStats.values()){
       if(counts.has(st.key)) continue;
       if(st.tx <= 0 && st.rx <= 0 && st.conn_count <= 0) continue;
+      // Keep the dropdown consistent with the disconnected section under a PROXY/DIRECT filter
+      if(CONN_FILTER !== 'all'){
+        const t = appStatTraffic(st, CONN_FILTER);
+        if(t.tx <= 0 && t.rx <= 0) continue;
+      }
       const subBase = st.sub ? st.sub.replace(/\.exe$/i, '').toLowerCase() : '';
       const label = st.app && st.sub && st.title.toLowerCase() !== subBase
         ? `${st.title} (${st.sub})`
@@ -3031,6 +3086,98 @@ function renderIdleGroupHtml(st, since){
     </div>
   </section>`;
 }
+let EXPANDED_APP_STATS = new Set();
+function renderAppStats(){
+  const action = CONN_FILTER;
+  const rows = [...buildAppCumulativeStats().values()]
+    .map(st => {
+      const t = appStatTraffic(st, action);
+      return {st, tx: t.tx, rx: t.rx, total: t.tx + t.rx};
+    })
+    .filter(r => r.total > 0)
+    .sort((a, b) => b.total - a.total || a.st.title.localeCompare(b.st.title, 'zh-CN'));
+  const grand = rows.reduce((acc, r) => acc + r.total, 0);
+  const activeKeys = new Set((ACTIVE_CONNS.connections || []).map(connGroupKey));
+  const since = ACTIVE_CONNS.stats_since || '';
+
+  for(const id of ['#connLayoutMode', '#btnCloseAllConns', '#connsSummaryDot']) $(id).hidden = true;
+  const resetBtn = $('#btnResetConnStats');
+  resetBtn.hidden = false;
+  resetBtn.disabled = grand <= 0;
+
+  const txBps = rows.reduce((acc, r) => acc + r.st.tx_bps, 0);
+  const rxBps = rows.reduce((acc, r) => acc + r.st.rx_bps, 0);
+  const speedEl = $('#connsSummarySpeed');
+  speedEl.textContent = formatSpeedPair(txBps, rxBps);
+  speedEl.className = 'conn-speed-pill' + ((txBps > 0 || rxBps > 0) ? ' live' : '');
+  const trafficEl = $('#connsSummaryTraffic');
+  trafficEl.textContent = `${action === 'all' ? '累计' : (action === 'PROXY' ? '代理累计' : '直连累计')} ↑ ${formatBytes(rows.reduce((acc, r) => acc + r.tx, 0))} · ↓ ${formatBytes(rows.reduce((acc, r) => acc + r.rx, 0))}`;
+  trafficEl.title = `自 ${since || '本次启动'} 按应用累计（含已断开连接）`;
+
+  const liveCount = (ACTIVE_CONNS.connections || []).length;
+  const countEl = $('#connsCount');
+  countEl.textContent = String(liveCount);
+  countEl.className = 'badge' + (liveCount ? ' good' : '');
+  $('#connsSummaryCount').textContent = rows.length ? `${rows.length} 个应用 · ${activeKeys.size} 个活跃` : '0 个应用';
+
+  const body = $('#connsBody');
+  if(!rows.length){
+    body.innerHTML = `<div class="events-empty">${action !== 'all' ? '当前筛选下没有应用流量' : '暂无应用流量，启动应用并产生网络请求后会在这里按应用汇总'}<br><button class="btn tiny" id="btnClearConnFilters" type="button">清除筛选</button></div>`;
+    return;
+  }
+  // The proxy/direct split is only meaningful without an action filter
+  const split = action === 'all';
+  const legend = split
+    ? `<div class="app-stat-legend"><span><b class="seg-proxy"></b>走代理 ${formatBytes(rows.reduce((acc, r) => acc + r.st.txByAction.PROXY + r.st.rxByAction.PROXY, 0))}</span><span><b class="seg-direct"></b>直连 ${formatBytes(rows.reduce((acc, r) => acc + r.st.txByAction.DIRECT + r.st.rxByAction.DIRECT, 0))}</span><span>自 ${esc(since || '本次启动')}</span></div>`
+    : '';
+  body.innerHTML = legend + rows.map((r, i) => {
+    const st = r.st;
+    const expanded = EXPANDED_APP_STATS.has(st.key);
+    const proxyBytes = st.txByAction.PROXY + st.rxByAction.PROXY;
+    const directBytes = st.txByAction.DIRECT + st.rxByAction.DIRECT;
+    const barTotal = Math.max(1, proxyBytes + directBytes);
+    const pct = grand > 0 ? r.total / grand * 100 : 0;
+    const live = r.st.tx_bps > 0 || r.st.rx_bps > 0;
+    const iconImg = appIconMarkup(st.app);
+    const bar = split
+      ? `<div class="app-stat-bar" title="代理 ${formatBytes(proxyBytes)} · 直连 ${formatBytes(directBytes)}"><i class="seg-proxy" style="width:${(proxyBytes / barTotal * 100).toFixed(2)}%"></i><i class="seg-direct" style="width:${(directBytes / barTotal * 100).toFixed(2)}%"></i></div>`
+      : `<div class="app-stat-bar" title="占全部的 ${pct.toFixed(1)}%"><i class="${action === 'PROXY' ? 'seg-proxy' : 'seg-direct'}" style="width:${Math.max(2, pct).toFixed(2)}%"></i></div>`;
+    return `<section class="conn-group${expanded ? '' : ' collapsed'}" data-akey="${esc(st.key)}">
+    <button type="button" class="app-stat-row app-stat-toggle" data-atoggle="${esc(st.key)}" aria-expanded="${String(expanded)}" title="${expanded ? '收起连接明细' : '展开查看连接明细'}">
+      <div class="app-stat-main">
+        <div class="app-stat-head">
+          <span class="conn-group-avatar" style="background:${colorOf(st.title)}">${iconImg}${esc(initial(st.title))}</span>
+          <span class="conn-group-name">${esc(st.title)}</span>
+          ${st.sub ? `<span class="conn-group-sub">${esc(st.sub)}</span>` : ''}
+          ${activeKeys.has(st.key) ? '<span class="badge good">活跃</span>' : ''}
+          ${live ? `<span class="conn-row-speed">${formatSpeedPair(r.st.tx_bps, r.st.rx_bps)}</span>` : ''}
+        </div>
+        ${bar}
+      </div>
+      <div class="app-stat-side">
+        <span class="app-stat-total" title="上传 ${formatBytes(r.tx)} · 下载 ${formatBytes(r.rx)}">↑ ${formatBytes(r.tx)} · ↓ ${formatBytes(r.rx)}</span>
+        <span class="app-stat-total">${formatBytes(r.total)}</span>
+        <span class="app-stat-pct" title="占全部流量的 ${pct.toFixed(1)}%">${pct < 0.1 ? '<0.1' : pct.toFixed(1)}%</span>
+      </div>
+    </button>
+    ${expanded ? appStatDetailHtml(st) : ''}
+  </section>`;
+  }).join('');
+  loadAppIcons(body);
+}
+function appStatDetailHtml(st){
+  const active = (ACTIVE_CONNS.connections || []).filter(c => connAttribution(c).key === st.key);
+  const ended = (CLOSED_CONNS?.connections || []).filter(c => connAttribution(c).key === st.key);
+  const part = (label, list, view) => `<div class="conn-idle-divider"><span>${label} ${list.length} 条</span></div>`
+    + renderConnListHtml(list.map(c => ({conn: c, attr: connAttribution(c)})), {showProcPill: false, view, sortField: view === 'ended' ? 'tx_bytes' : ''});
+  let html = '';
+  if(active.length) html += part('活跃', active, 'active');
+  if(ended.length) html += part('已结束', ended, 'ended');
+  if(!html){
+    html = `<div class="events-empty">${CLOSED_CONNS_LOAD ? '正在读取已结束连接…' : (CLOSED_CONNS?.error ? '已结束连接读取失败，点击刷新重试' : '暂无连接明细')}</div>`;
+  }
+  return `<div class="app-stat-detail">${html}</div>`;
+}
 function renderConnections(){
   const ended = CONN_VIEW === 'ended';
   document.querySelectorAll('[data-cview]').forEach(btn => {
@@ -3038,9 +3185,9 @@ function renderConnections(){
     btn.classList.toggle('active', selected);
     btn.setAttribute('aria-pressed', String(selected));
   });
-  for(const id of ['#connLayoutMode', '#btnResetConnStats', '#btnCloseAllConns', '#connsSummaryDot', '#connsSummarySpeed']){
-    $(id).hidden = ended;
-  }
+  if(CONN_VIEW === 'apps'){ renderAppStats(); return; }
+  for(const id of ['#connLayoutMode', '#btnResetConnStats', '#btnCloseAllConns', '#connsSummaryDot']) $(id).hidden = ended;
+  $('#connsSummarySpeed').hidden = false;
   $('#connHistorySort').hidden = !ended;
   $('#connsSummaryCount').title = '';
   if(ended){
@@ -3078,14 +3225,15 @@ function renderConnections(){
   const idleApps = [...appStats.values()]
     .filter(st => !activeKeys.has(st.key) && (st.tx > 0 || st.rx > 0 || (st.key !== '__unknown__' && st.conn_count > 0)))
     .filter(st => {
-      if(CONN_FILTER !== 'all') return false;
       if(CONN_APP_FILTER !== 'all' && st.key !== CONN_APP_FILTER) return false;
       if(CONN_QUERY){
         const q = CONN_QUERY.toLowerCase();
         const hay = [st.title, st.sub, ...st.childProcs].join(' ').toLowerCase();
         if(!hay.includes(q)) return false;
       }
-      return true;
+      // With a PROXY/DIRECT filter only apps that carried traffic through that path stay visible
+      const t = appStatTraffic(st, CONN_FILTER);
+      return t.tx > 0 || t.rx > 0;
     })
     .sort((a, b) => (b.tx + b.rx) - (a.tx + a.rx));
 
@@ -3304,6 +3452,7 @@ async function resetConnectionStats(){
     applyConnsSnapshot(r);
     CLOSED_CONNS = null;
     CLOSED_CONNS_LOAD = null;
+    EXPANDED_APP_STATS.clear();
     if(CONN_VIEW === 'ended') loadClosedConnections();
     else renderConnections();
     toast('已清零本次运行累计流量', {type:'ok'});
@@ -3349,7 +3498,7 @@ async function loadConnections(){
   ACTIVE_CONNS_LOAD = null;
   if(!snapshot?.ok) return;
   applyConnsSnapshot(snapshot);
-  if(CONN_VIEW === 'active') renderConnections();
+  if(CONN_VIEW !== 'ended') renderConnections();
 }
 async function loadClosedConnections(){
   if(CLOSED_CONNS_LOAD !== null) return;
@@ -3363,7 +3512,7 @@ async function loadClosedConnections(){
   CLOSED_CONNS_LOAD = null;
   if(snapshot?.unchanged) return;
   CLOSED_CONNS = snapshot?.ok ? snapshot : {error: true};
-  if(CONN_VIEW === 'ended') renderConnections();
+  if(CONN_VIEW !== 'active') renderConnections();
 }
 function loadCurrentConnections(){
   return CONN_VIEW === 'ended' ? loadClosedConnections() : loadConnections();
@@ -5625,6 +5774,16 @@ $('#connsBody').addEventListener('click', async e => {
     if(COLLAPSED_CONN_GROUPS.has(key)) COLLAPSED_CONN_GROUPS.delete(key);
     else COLLAPSED_CONN_GROUPS.add(key);
     renderConnections();
+    return;
+  }
+  const aToggle = e.target.closest('button[data-atoggle]');
+  if(aToggle){
+    const key = aToggle.dataset.atoggle;
+    if(EXPANDED_APP_STATS.has(key)) EXPANDED_APP_STATS.delete(key);
+    else EXPANDED_APP_STATS.add(key);
+    renderConnections();
+    // Refresh ended connections so a stale (possibly empty) cache never hides detail rows
+    if(EXPANDED_APP_STATS.size) loadClosedConnections();
     return;
   }
   const gClose = e.target.closest('button.conn-close-btn[data-gclose]');

@@ -186,6 +186,7 @@ async function startServer() {
       ended_at: 1796267700, ended_time: '12-03 11:15:00', tx_bytes: 2048, rx_bytes: 512,
     },
   ];
+  const initialEndedConnections = endedConnections;
   let endedRevision = 1;
   let processStats = [
     {
@@ -194,6 +195,8 @@ async function startServer() {
       ancestors: [],
       tx_bytes: 30720,
       rx_bytes: 2097152,
+      tx_by_action: { PROXY: 28672, DIRECT: 2048 },
+      rx_by_action: { PROXY: 2048000, DIRECT: 49152 },
       tx_bps: 4096,
       rx_bps: 122880,
       conn_count: 5,
@@ -207,6 +210,8 @@ async function startServer() {
       ],
       tx_bytes: 20480,
       rx_bytes: 524288,
+      tx_by_action: { PROXY: 20480, DIRECT: 0 },
+      rx_by_action: { PROXY: 524288, DIRECT: 0 },
       tx_bps: 4096,
       rx_bps: 40960,
       conn_count: 8,
@@ -218,12 +223,15 @@ async function startServer() {
       ancestors: [],
       tx_bytes: 4096,
       rx_bytes: 98304,
+      tx_by_action: { PROXY: 0, DIRECT: 4096 },
+      rx_by_action: { PROXY: 0, DIRECT: 98304 },
       tx_bps: 0,
       rx_bps: 0,
       conn_count: 2,
       last_seen_time: '11:16:10',
     },
   ];
+  const initialProcessStats = processStats;
   const connSnapshot = () => {
     const activeProcs = new Set(activeConnections.map((c) => c.process.toLowerCase()));
     const ps = processStats.map((p) => ({
@@ -366,7 +374,7 @@ async function startServer() {
       const activeProcs = new Set(activeConnections.map((c) => c.process.toLowerCase()));
       processStats = processStats
         .filter((p) => activeProcs.has(p.process.toLowerCase()))
-        .map((p) => ({ ...p, tx_bytes: 0, rx_bytes: 0, conn_count: activeConnections.filter((c) => c.process.toLowerCase() === p.process.toLowerCase()).length }));
+        .map((p) => ({ ...p, tx_bytes: 0, rx_bytes: 0, tx_by_action: { PROXY: 0, DIRECT: 0 }, rx_by_action: { PROXY: 0, DIRECT: 0 }, conn_count: activeConnections.filter((c) => c.process.toLowerCase() === p.process.toLowerCase()).length }));
       res.end(JSON.stringify(connSnapshot()));
       return;
     }
@@ -816,14 +824,15 @@ async function startServer() {
     socket.on('error', () => wsClients.delete(socket));
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const setConnections = ({ active, ended } = {}) => {
+  const setConnections = ({ active, ended, stats } = {}) => {
     if (active !== undefined) activeConnections = active;
     if (ended !== undefined) {
       endedConnections = ended;
       endedRevision += 1;
     }
+    if (stats !== undefined) processStats = stats;
   };
-  return { server, requests, wsMessages, setConnections, url: `http://127.0.0.1:${server.address().port}` };
+  return { server, requests, wsMessages, setConnections, url: `http://127.0.0.1:${server.address().port}`, initialProcessStats, initialEndedConnections };
 }
 
 async function startBrowser(browser) {
@@ -1096,7 +1105,7 @@ test('DroidBridge dashboard keeps ADB settings independent from proxy settings',
 });
 
 test('DroidBridge dashboard live chain, search, routing feed and undo', { timeout: 60000 }, async (t) => {
-  const { server, requests, wsMessages, setConnections, url } = await startServer();
+  const { server, requests, wsMessages, setConnections, url, initialProcessStats, initialEndedConnections } = await startServer();
   const browser = await startBrowser(findBrowser());
   t.after(async () => {
     await browser.close();
@@ -1865,6 +1874,123 @@ test('DroidBridge dashboard live chain, search, routing feed and undo', { timeou
     }
 
     // Return to events tab so subsequent tests start cleanly
+    await browser.evaluate("document.querySelector('#tabEvents').click()");
+  });
+
+  await t.test('app traffic overview ranks apps by usage, splits proxy/direct, and keeps filtered disconnected apps visible', async () => {
+    // The previous subtest reset the stats; restore the fixture and keep only c3 (agy.EXE, child of 示例应用) active
+    setConnections({
+      stats: initialProcessStats,
+      ended: initialEndedConnections,
+      active: [{
+      id: 'c3',
+      host: 'daily-cloudcode-pa.googleapis.com',
+      port: 443,
+      target: 'daily-cloudcode-pa.googleapis.com:443',
+      protocol: 'HTTPS',
+      action: 'PROXY',
+      rule: 'MATCH,PROXY',
+      client: '127.0.0.1:53121',
+      pid: 13608,
+      process: 'agy.EXE',
+      process_path: 'C:\\Users\\SR\\.mirasim\\agents\\antigravity\\current\\bin\\agy.EXE',
+      ancestors: [{ pid: 1672, process: 'app.exe', process_path: 'C:\\Apps\\Example\\app.exe' }],
+      started_time: '11:15:20',
+      duration_s: 120,
+      tx_bytes: 6144,
+      rx_bytes: 51200,
+      tx_bps: 4096,
+      rx_bps: 40960,
+      active: true,
+    }] });
+    await browser.evaluate(`(() => {
+      document.querySelector('#navTraffic').click();
+      document.querySelector('#tabConnections').click();
+      document.querySelector('[data-cview="apps"]').click();
+    })()`);
+    await browser.waitFor("document.querySelectorAll('#connsBody [data-akey]').length === 2");
+
+    const overview = await browser.evaluate(`(() => ({
+      selected: document.querySelector('[data-cview="apps"]').getAttribute('aria-pressed'),
+      keys: [...document.querySelectorAll('#connsBody [data-akey]')].map((el) => el.dataset.akey),
+      totals: [...document.querySelectorAll('#connsBody .app-stat-side .app-stat-total:nth-child(2)')].map((el) => el.textContent.trim()),
+      pcts: [...document.querySelectorAll('#connsBody .app-stat-pct')].map((el) => el.textContent.trim()),
+      activeBadges: [...document.querySelectorAll('#connsBody [data-akey]')].map((el) => el.querySelectorAll('.badge.good').length),
+      legend: document.querySelector('#connsBody .app-stat-legend')?.textContent.replace(/\\s+/g, ' ').trim() || '',
+      proxySegWidths: [...document.querySelectorAll('#connsBody .app-stat-bar .seg-proxy')].map((el) => el.style.width),
+      summary: document.querySelector('#connsSummaryCount').textContent,
+      traffic: document.querySelector('#connsSummaryTraffic').textContent.trim(),
+      layoutModeHidden: document.querySelector('#connLayoutMode').hidden,
+      closeAllHidden: document.querySelector('#btnCloseAllConns').hidden,
+    }))()`);
+    assert.equal(overview.selected, 'true');
+    // Ranked by total bytes: 示例应用 (2.55 MB) before chrome.exe (100.0 KB)
+    assert.deepEqual(overview.keys, ['app:sample-app', 'proc:chrome.exe']);
+    assert.deepEqual(overview.totals, ['2.55 MB', '100.0 KB']);
+    assert.equal(overview.pcts[0], '96.3%');
+    assert.equal(overview.pcts[1], '3.7%');
+    assert.deepEqual(overview.activeBadges, [1, 0]);
+    assert.match(overview.legend, /走代理 2\.50 MB/);
+    assert.match(overview.legend, /直连 150\.0 KB/);
+    // 示例应用 is nearly all proxy; chrome.exe is all direct
+    assert.equal(overview.proxySegWidths[0], '98.08%');
+    assert.equal(overview.proxySegWidths[1], '0%');
+    assert.equal(overview.summary, '2 个应用 · 1 个活跃');
+    assert.equal(overview.traffic, '累计 ↑ 54.0 KB · ↓ 2.59 MB');
+    assert.equal(overview.layoutModeHidden, true);
+    assert.equal(overview.closeAllHidden, true);
+
+    // PROXY filter scopes every number to the proxied share only
+    await browser.evaluate("document.querySelector('#connChips [data-cfilter=\"PROXY\"]').click()");
+    const proxied = await browser.evaluate(`(() => ({
+      keys: [...document.querySelectorAll('#connsBody [data-akey]')].map((el) => el.dataset.akey),
+      totals: [...document.querySelectorAll('#connsBody .app-stat-side .app-stat-total:nth-child(2)')].map((el) => el.textContent.trim()),
+      traffic: document.querySelector('#connsSummaryTraffic').textContent.trim(),
+      legendPresent: !!document.querySelector('#connsBody .app-stat-legend'),
+    }))()`);
+    assert.deepEqual(proxied.keys, ['app:sample-app']);
+    assert.deepEqual(proxied.totals, ['2.50 MB']);
+    assert.equal(proxied.traffic, '代理累计 ↑ 48.0 KB · ↓ 2.45 MB');
+    assert.equal(proxied.legendPresent, false);
+
+    // DIRECT filter surfaces the disconnected app.exe share that the old idle section used to hide
+    await browser.evaluate("document.querySelector('#connChips [data-cfilter=\"DIRECT\"]').click()");
+    const direct = await browser.evaluate(`(() => ({
+      keys: [...document.querySelectorAll('#connsBody [data-akey]')].map((el) => el.dataset.akey),
+      totals: [...document.querySelectorAll('#connsBody .app-stat-side .app-stat-total:nth-child(2)')].map((el) => el.textContent.trim()),
+      traffic: document.querySelector('#connsSummaryTraffic').textContent.trim(),
+      segClass: document.querySelector('#connsBody .app-stat-bar i')?.className || '',
+    }))()`);
+    assert.deepEqual(direct.keys, ['proc:chrome.exe', 'app:sample-app']);
+    assert.deepEqual(direct.totals, ['100.0 KB', '50.0 KB']);
+    assert.equal(direct.traffic, '直连累计 ↑ 6.0 KB · ↓ 144.0 KB');
+    assert.equal(direct.segClass, 'seg-direct');
+
+    // Back to "all", then expand a row in place: active + ended details load without leaving the overview
+    await browser.evaluate("document.querySelector('#connChips [data-cfilter=\"all\"]').click()");
+    await browser.evaluate("document.querySelector('#connsBody [data-atoggle=\"app:sample-app\"]').click()");
+    await browser.waitFor("document.querySelector('#connsBody [data-akey=\"app:sample-app\"] .app-stat-detail .conn-row') !== null");
+    // Ended connections are fetched on demand after the row expands
+    await browser.waitFor("document.querySelectorAll('#connsBody [data-akey=\"app:sample-app\"] .app-stat-detail .conn-idle-divider').length === 2");
+    const expanded = await browser.evaluate(`(() => ({
+      ariaExpanded: document.querySelector('#connsBody [data-atoggle=\"app:sample-app\"]').getAttribute('aria-expanded'),
+      viewStillApps: document.querySelector('[data-cview="apps"]').getAttribute('aria-pressed'),
+      appFilterUntouched: document.querySelector('#connAppFilter').value,
+      dividers: [...document.querySelectorAll('#connsBody [data-akey=\"app:sample-app\"] .conn-idle-divider')].map((el) => el.textContent.trim()),
+      rowIds: [...document.querySelectorAll('#connsBody [data-akey=\"app:sample-app\"] .app-stat-detail .conn-row')].map((el) => el.dataset.cid),
+      otherRowStillCollapsed: document.querySelectorAll('#connsBody [data-akey=\"proc:chrome.exe\"] .app-stat-detail').length,
+    }))()`);
+    assert.equal(expanded.ariaExpanded, 'true');
+    assert.equal(expanded.viewStillApps, 'true');
+    assert.equal(expanded.appFilterUntouched, 'all');
+    assert.deepEqual(expanded.dividers, ['活跃 1 条', '已结束 2 条']);
+    // c3 is live; c-ended-upload/c-ended-recent belong to 示例应用 via agy.EXE, sorted by upload
+    assert.deepEqual(expanded.rowIds, ['c3', 'c-ended-upload', 'c-ended-recent']);
+    assert.equal(expanded.otherRowStillCollapsed, 0);
+
+    await browser.evaluate("document.querySelector('#connsBody [data-atoggle=\"app:sample-app\"]').click()");
+    assert.equal(await browser.evaluate("document.querySelectorAll('#connsBody .app-stat-detail').length"), 0);
+
     await browser.evaluate("document.querySelector('#tabEvents').click()");
   });
 
