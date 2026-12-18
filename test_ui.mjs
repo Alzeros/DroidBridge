@@ -814,7 +814,10 @@ async function startServer() {
             } else if (msg.type === 'get_clipboard') {
               sendWsText(socket, JSON.stringify({ type: 'clipboard', text: '验证码 884210', time: '19:15:00' }));
             } else if (msg.type === 'clipboard') {
-              sendWsText(socket, JSON.stringify({ type: 'ack_clipboard', seq: wsMessages.length }));
+              // Mirror the real bridge: report the sequence that was used, then ACK that same one
+              const seq = wsMessages.length;
+              sendWsText(socket, JSON.stringify({ type: 'clipboard_sent', seq, ref: msg.ref ?? null }));
+              sendWsText(socket, JSON.stringify({ type: 'ack_clipboard', seq }));
             }
           } catch {}
         }
@@ -2501,18 +2504,41 @@ test('DroidBridge dashboard live chain, search, routing feed and undo', { timeou
       assert.ok(cnDirect, 'direct Chinese IME composition on canvas must paste directly');
       assert.ok(ctrlA, 'Ctrl+A on proxy must forward Android KEYCODE_A with META_CTRL');
 
-      // Ctrl+C & Ctrl+V work even when focus is on document.body (e.g. after Alt+Tab from another PC app)
-      await popBrowser.evaluate(`(() => {
+      // Ctrl+C & Ctrl+V work even when focus is on document.body (e.g. after Alt+Tab from another PC app).
+      // With the "Ctrl+V sends PC clipboard" switch off (the default), Ctrl+V pastes the phone's own clipboard.
+      const keyCount = (pred) => wsMessages.filter(pred).length;
+      const fireCtrlCV = () => popBrowser.evaluate(`(() => {
         document.activeElement && document.activeElement.blur && document.activeElement.blur();
         document.dispatchEvent(new KeyboardEvent('keydown', { key: 'c', ctrlKey: true, bubbles: true, cancelable: true }));
         const dt = new DataTransfer();
         dt.setData('text/plain', '来自电脑CtrlV的文本');
         document.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt }));
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'v', ctrlKey: true, bubbles: true, cancelable: true }));
       })()`);
+      const setPastePc = (on) => popBrowser.evaluate(`(() => {
+        const box = document.querySelector('#phoneClipPastePc');
+        box.checked = ${on ? 'true' : 'false'};
+        box.dispatchEvent(new Event('change'));
+      })()`);
+
+      await setPastePc(false);
+      const nativePasteBefore = keyCount((m) => m.type === 'key' && m.keycode === 279);
+      const clipBeforeOff = keyCount((m) => m.type === 'clipboard');
+      await fireCtrlCV();
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      assert.equal(keyCount((m) => m.type === 'clipboard'), clipBeforeOff, 'switch off: a paste event must not forward the PC clipboard');
+      assert.equal(keyCount((m) => m.type === 'key' && m.keycode === 279), nativePasteBefore + 1, 'switch off: Ctrl+V must paste the phone clipboard');
+
+      // Turning the switch on restores forwarding the PC clipboard with paste=true
+      await setPastePc(true);
+      await fireCtrlCV();
       const ctrlC = await waitWs((m) => m.type === 'get_clipboard' && m.copy_key === 1);
       const ctrlV = await waitWs((m) => m.type === 'clipboard' && m.text === '来自电脑CtrlV的文本' && m.paste === true);
       assert.ok(ctrlC, 'Ctrl+C anywhere in phone view must emit native scrcpy get_clipboard(copy_key=1)');
-      assert.ok(ctrlV, 'Ctrl+V paste anywhere in phone view must forward clipboard text with paste=true');
+      assert.ok(ctrlV, 'Ctrl+V with the switch on must forward clipboard text with paste=true');
+      assert.equal(await popBrowser.evaluate("localStorage.getItem('droidbridge.phoneClipPastePc')"), '1');
+      // Leave the switch at its default for later assertions
+      await setPastePc(false);
 
       // Right-click on canvas opens quick context menu instead of unexpectedly navigating Back
       const backBefore = wsMessages.filter((m) => m.type === 'action' && m.name === 'back_or_screen_on').length;

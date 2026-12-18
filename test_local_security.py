@@ -115,6 +115,68 @@ class ActivationTests(unittest.TestCase):
                 first.close()
 
 
+class PopoutWindowTests(unittest.TestCase):
+    """Opening a phone app in its own window must never attach two pages to one session."""
+
+    def setUp(self):
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), droidbridge.Handler)
+        threading.Thread(target=self.server.serve_forever, args=(0.02,), daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        patchers = [
+            patch.object(droidbridge.Handler, "_is_desktop_client", return_value=True),
+            patch.object(droidbridge, "API_TOKEN", "popout-test-token"),
+            patch.object(droidbridge, "_phone_mirror"),
+            patch.object(droidbridge, "focus_window_by_title", return_value=False),
+            patch.object(droidbridge, "focus_any_ui_window", return_value=False),
+            patch.object(droidbridge, "open_window"),
+            patch.object(droidbridge, "_schedule_resize_window"),
+        ]
+        for patcher in patchers:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        droidbridge._phone_mirror.start.return_value = {"ok": True, "clients": 0, "sessions": []}
+
+    def open(self):
+        conn = http.client.HTTPConnection(*self.server.server_address, timeout=3)
+        try:
+            body = json.dumps({"package": "com.example.app", "name": "Example", "preset": "phone"})
+            conn.request(
+                "POST",
+                "/api/phone/app/open",
+                body=body,
+                headers={"Content-Type": "application/json", "X-DroidBridge-Token": "popout-test-token"},
+            )
+            response = conn.getresponse()
+            return response.status, json.loads(response.read())
+        finally:
+            conn.close()
+
+    def test_no_window_and_no_client_opens_a_new_window(self):
+        status, body = self.open()
+        self.assertEqual(status, 200)
+        self.assertTrue(body["ok"])
+        self.assertFalse(body["already_attached"])
+        droidbridge.open_window.assert_called_once()
+        droidbridge.focus_any_ui_window.assert_not_called()
+
+    def test_live_client_without_a_matching_window_does_not_open_a_second_one(self):
+        droidbridge._phone_mirror.start.return_value = {"ok": True, "clients": 1, "sessions": []}
+        status, body = self.open()
+        self.assertEqual(status, 200)
+        self.assertTrue(body["already_attached"])
+        droidbridge.open_window.assert_not_called()
+        droidbridge.focus_any_ui_window.assert_called_once()
+
+    def test_live_client_with_a_matching_window_only_focuses_it(self):
+        droidbridge._phone_mirror.start.return_value = {"ok": True, "clients": 1, "sessions": []}
+        droidbridge.focus_window_by_title.return_value = True
+        status, body = self.open()
+        self.assertEqual(status, 200)
+        self.assertTrue(body["focused_existing"])
+        droidbridge.open_window.assert_not_called()
+
+
 class LocalConfigTests(unittest.TestCase):
     def test_runtime_diagnostics_log_first_error_rotate_cleanly_and_bound_keys(self):
         import droidbridge

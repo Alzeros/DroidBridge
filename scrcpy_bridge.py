@@ -1658,8 +1658,23 @@ class PhoneMirrorManager:
                         with self._lock:
                             if cur_slot is not None:
                                 cur_slot.last_sent_clipboard = ("", 0.0)
-                    packets = encode_control_command(cmd, seq_fn=cur.next_sequence)
+                    used_seq = None
+
+                    def _alloc_seq():
+                        nonlocal used_seq
+                        used_seq = cur.next_sequence()
+                        return used_seq
+
+                    packets = encode_control_command(cmd, seq_fn=_alloc_seq)
                     cur.send_control_packets(packets)
+                    if cmd_type == "clipboard" and used_seq is not None:
+                        # Tell the client which sequence this paste got so a late ACK cannot be
+                        # mistaken for the confirmation of the next one
+                        client.enqueue_text(json.dumps({
+                            "type": "clipboard_sent",
+                            "seq": used_seq,
+                            "ref": cmd.get("ref"),
+                        }, ensure_ascii=False))
                 except (ValueError, ScrcpyError) as exc:
                     client.enqueue_text(json.dumps({"type": "error", "message": str(exc)}, ensure_ascii=False))
         except WebSocketError:

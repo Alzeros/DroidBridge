@@ -1612,12 +1612,13 @@
             <label class="phone-clip-auto" style="margin-top:7px" title="开启后点击手机画面直接打字由电脑输入法管理中/英与标点，避免手机输入法篡改英文符号；终端/游戏场景可取消勾选">
               <input type="checkbox" id="phoneDirectPcIme" checked>画面直打跟随电脑输入法（Shift 切中/英）
             </label>
-            <div class="phone-text-hint">点击手机画面可直接打字；支持 Ctrl+V 粘贴电脑剪贴板、Ctrl+C 复制手机选中文本、Ctrl+A/X/Z；Ctrl+滚轮缩放；拖入文件直传/装 APK。</div>
+            <div class="phone-text-hint">点击手机画面可直接打字；支持 Ctrl+C 复制手机选中文本、Ctrl+A/X/Z；Ctrl+滚轮缩放；拖入文件直传/装 APK。</div>
             <div class="phone-clip-sync">
               <div class="phone-clip-head">
                 <span class="phone-clip-head-left">
-                  <strong>手机剪贴板</strong>
-                  <label class="phone-clip-auto" title="手机复制内容时自动写入电脑剪贴板"><input type="checkbox" id="phoneClipAutoSync" checked>自动同步</label>
+                  <strong>剪贴板</strong>
+                  <label class="phone-clip-auto" title="开启后，在手机画面按 Ctrl+V 会把电脑剪贴板发到手机并粘贴；关闭时 Ctrl+V 粘贴手机自己的剪贴板。发电脑内容可改用右键菜单或下方按钮"><input type="checkbox" id="phoneClipPastePc">Ctrl+V 发电脑剪贴板</label>
+                  <label class="phone-clip-auto" title="开启后，手机上复制的内容会立刻覆盖电脑剪贴板"><input type="checkbox" id="phoneClipAutoSync">手机→电脑自动同步</label>
                 </span>
                 <span class="phone-clip-actions">
                   <button type="button" class="btn tiny" id="btnPhoneClipPull" disabled title="主动读取手机当前剪贴板">拉取</button>
@@ -1832,7 +1833,7 @@
 </div>
 
 <div class="phone-ctx-menu" id="phoneContextMenu" role="menu" aria-label="手机画面快捷菜单" hidden>
-  <button type="button" class="phone-ctx-item" role="menuitem" data-pctx="paste"><span>粘贴电脑剪贴板</span><span class="phone-ctx-kbd">Ctrl+V</span></button>
+  <button type="button" class="phone-ctx-item" role="menuitem" data-pctx="paste"><span>粘贴电脑剪贴板</span></button>
   <button type="button" class="phone-ctx-item" role="menuitem" data-pctx="copy"><span>复制选中内容</span><span class="phone-ctx-kbd">Ctrl+C</span></button>
   <button type="button" class="phone-ctx-item" role="menuitem" data-pctx="cut"><span>剪切选中内容</span><span class="phone-ctx-kbd">Ctrl+X</span></button>
   <button type="button" class="phone-ctx-item" role="menuitem" data-pctx="select_all"><span>全选</span><span class="phone-ctx-kbd">Ctrl+A</span></button>
@@ -1924,16 +1925,20 @@ let PHONE_FPS_STAMPS = [];
 let PHONE_FPS_VALUE = 0;
 let PHONE_LAST_RESET_TS = 0;
 let PHONE_RECONNECT_TIMER = null;
+let PHONE_RECONNECT_FAILURES = 0;
+const PHONE_RECONNECT_MAX_FAILURES = 8;
 let PHONE_BUSY = false;
 let PHONE_DEVICE_INFO = null;
 let PHONE_CLIP_TEXT = '';
-let PHONE_CLIP_AUTO = true;
+let PHONE_CLIP_AUTO = false;
+let PHONE_CLIP_PASTE_PC = false;
 let PHONE_UPLOADING = false;
 let PHONE_RECORDER = null;
 let PHONE_REC_CHUNKS = [];
 let PHONE_REC_STARTED = 0;
 let PHONE_REC_TIMER = null;
 let PHONE_PINCHING = false;
+let PHONE_PINCH_TIMERS = [];
 let PHONE_DROP_DEPTH = 0;
 
 function esc(s){
@@ -2018,6 +2023,13 @@ function initial(name){
 }
 
 /* Navigation */
+// Video is what MediaRecorder captures, so pausing it mid-recording would freeze the file
+function isPhoneRecording(){
+  return !!(PHONE_RECORDER && PHONE_RECORDER.state === 'recording');
+}
+function phoneVideoShouldPause(){
+  return ACTIVE_VIEW !== 'phone' && !isPhoneRecording();
+}
 function setActiveView(view){
   if(view === 'rules'){
     setActiveView('traffic');
@@ -2040,7 +2052,7 @@ function setActiveView(view){
   });
   $('#mainStage').scrollTop = 0;
   if(prevView === 'phone' && view !== 'phone'){
-    sendPhoneWs({type:'pause', paused:true});
+    sendPhoneWs({type:'pause', paused: phoneVideoShouldPause()});
   }
   syncConnsPolling();
   if(view === 'traffic'){
@@ -4579,6 +4591,7 @@ function sendPhoneWs(obj){
 function closePhoneWs(){
   clearTimeout(PHONE_RECONNECT_TIMER);
   PHONE_RECONNECT_TIMER = null;
+  PHONE_RECONNECT_FAILURES = 0;
   if(PHONE_WS){
     const ws = PHONE_WS;
     PHONE_WS = null;
@@ -4598,7 +4611,10 @@ function connectPhoneWs(){
   PHONE_WS = ws;
 
   ws.onopen = () => {
-    if(ACTIVE_VIEW !== 'phone'){
+    // Only a socket that stays open counts as recovered, so flapping connections still back off
+    const openedWs = ws;
+    setTimeout(() => { if(PHONE_WS === openedWs && openedWs.readyState === WebSocket.OPEN) PHONE_RECONNECT_FAILURES = 0; }, 2000);
+    if(phoneVideoShouldPause()){
       sendPhoneWs({type:'pause', paused:true});
     }
   };
@@ -4610,8 +4626,10 @@ function connectPhoneWs(){
           applyPhoneStatus(msg);
         }else if(msg.type === 'clipboard' && typeof msg.text === 'string'){
           handleDeviceClipboard(msg.text);
+        }else if(msg.type === 'clipboard_sent'){
+          onPhoneClipboardSent(msg);
         }else if(msg.type === 'ack_clipboard'){
-          onPhoneAckClipboard();
+          onPhoneAckClipboard(msg.seq);
         }else if(msg.type === 'error' && msg.message){
           toast(msg.message, {type:'err'});
         }
@@ -4623,10 +4641,18 @@ function connectPhoneWs(){
   ws.onclose = () => {
     if(PHONE_WS === ws) PHONE_WS = null;
     destroyPhoneDecoder();
+    resetPhonePointerState();
     if(PHONE_STATUS.running){
+      PHONE_RECONNECT_FAILURES += 1;
+      if(PHONE_RECONNECT_FAILURES > PHONE_RECONNECT_MAX_FAILURES){
+        toast('手机画面连接已断开，请点击「断开连接」后重新连接', {type:'err', duration: 8000});
+        log('投屏 WebSocket 多次重连失败，已停止自动重连', 'err');
+        return;
+      }
+      const delay = Math.min(15000, 1000 * 2 ** (PHONE_RECONNECT_FAILURES - 1));
       PHONE_RECONNECT_TIMER = setTimeout(() => {
         if(PHONE_STATUS.running) connectPhoneWs();
-      }, 1000);
+      }, delay);
     }
   };
 }
@@ -4645,6 +4671,7 @@ function applyPhoneStatus(st){
   if(!PHONE_STATUS.running){
     if(PHONE_RECORDER && PHONE_RECORDER.state === 'recording') stopPhoneRecording();
     resetPhoneDirectInputQueue();
+    resetPhonePointerState();
     PHONE_VIDEO_W = 0;
     PHONE_VIDEO_H = 0;
     PHONE_FPS_STAMPS = [];
@@ -5120,6 +5147,8 @@ function togglePhoneRecording(){
       PHONE_REC_CHUNKS = [];
       if(PHONE_RECORDER === rec) PHONE_RECORDER = null;
       updatePhoneRecButton();
+      // The stream was kept live only for the recording; resume the normal off-tab pause
+      if(phoneVideoShouldPause()) sendPhoneWs({type:'pause', paused:true});
       if(chunks.length){
         const blob = new Blob(chunks, {type: rec.mimeType || 'video/webm'});
         const name = phoneFileStamp() + '.webm';
@@ -5131,7 +5160,7 @@ function togglePhoneRecording(){
     rec.start(500);
     updatePhoneRecButton();
     PHONE_REC_TIMER = setInterval(updatePhoneRecButton, 500);
-    toast('开始录制手机画面', {type:'ok'});
+    toast('开始录制，录制期间切换页面不会暂停画面', {type:'ok'});
   }catch(e){
     PHONE_RECORDER = null;
     updatePhoneRecButton();
@@ -5194,6 +5223,11 @@ function triggerPhonePinch(pt, zoomIn){
   sendPair('down', r0);
   const steps = 5;
   let step = 1;
+  const later = (fn, ms) => {
+    const t = setTimeout(fn, ms);
+    PHONE_PINCH_TIMERS.push(t);
+    return t;
+  };
   const tick = () => {
     if(!PHONE_STATUS.running){
       PHONE_PINCHING = false;
@@ -5203,9 +5237,9 @@ function triggerPhonePinch(pt, zoomIn){
     sendPair('move', r);
     if(step < steps){
       step += 1;
-      setTimeout(tick, 20);
+      later(tick, 20);
     }else{
-      setTimeout(() => {
+      later(() => {
         if(PHONE_STATUS.running){
           const dx = r1 * diag, dy = r1 * diag;
           sendPhoneWs({type:'touch', action:'up', pointer_id:101, x:clampX(cx + dx), y:clampY(cy + dy), width:w, height:h});
@@ -5215,7 +5249,14 @@ function triggerPhonePinch(pt, zoomIn){
       }, 20);
     }
   };
-  setTimeout(tick, 20);
+  later(tick, 20);
+}
+// A dropped connection must not leave the phone thinking a finger is still down
+function resetPhonePointerState(){
+  PHONE_POINTER_DOWN = false;
+  PHONE_PINCHING = false;
+  for(const t of PHONE_PINCH_TIMERS) clearTimeout(t);
+  PHONE_PINCH_TIMERS = [];
 }
 async function loadPhoneStatus(){
   try{
@@ -5327,6 +5368,8 @@ let PHONE_PASTE_FLUSH_TIMER = null;
 let PHONE_PASTE_INFLIGHT = false;
 let PHONE_PASTE_SETTLE_TIMER = null;
 let PHONE_PENDING_KEYS = [];
+let PHONE_PASTE_REF = 0;
+let PHONE_PASTE_EXPECTED_SEQ = null;
 
 function resetPhoneDirectInputQueue(){
   clearTimeout(PHONE_PASTE_FLUSH_TIMER);
@@ -5336,9 +5379,16 @@ function resetPhoneDirectInputQueue(){
   PHONE_PASTE_BUF = '';
   PHONE_PASTE_INFLIGHT = false;
   PHONE_PENDING_KEYS = [];
+  PHONE_PASTE_EXPECTED_SEQ = null;
 }
-function onPhoneAckClipboard(){
+function onPhoneClipboardSent(msg){
+  if(!PHONE_PASTE_INFLIGHT || Number(msg.ref) !== PHONE_PASTE_REF) return;
+  PHONE_PASTE_EXPECTED_SEQ = msg.seq;
+}
+function onPhoneAckClipboard(seq){
   if(!PHONE_PASTE_INFLIGHT) return;
+  // Ignore an ACK left over from an earlier paste; the 160ms fallback still releases this one
+  if(PHONE_PASTE_EXPECTED_SEQ !== null && seq !== PHONE_PASTE_EXPECTED_SEQ) return;
   clearTimeout(PHONE_PASTE_SETTLE_TIMER);
   PHONE_PASTE_SETTLE_TIMER = setTimeout(() => {
     PHONE_PASTE_INFLIGHT = false;
@@ -5357,7 +5407,9 @@ function drainPhoneInputQueue(){
     const chunk = PHONE_PASTE_BUF;
     PHONE_PASTE_BUF = '';
     PHONE_PASTE_INFLIGHT = true;
-    sendPhoneWs({type:'clipboard', text: chunk, paste: true});
+    PHONE_PASTE_EXPECTED_SEQ = null;
+    PHONE_PASTE_REF += 1;
+    sendPhoneWs({type:'clipboard', text: chunk, paste: true, ref: PHONE_PASTE_REF});
     clearTimeout(PHONE_PASTE_SETTLE_TIMER);
     PHONE_PASTE_SETTLE_TIMER = setTimeout(() => {
       PHONE_PASTE_INFLIGHT = false;
@@ -5467,15 +5519,18 @@ function handlePhoneCtrlShortcut(e){
   }
   if(k === 'v'){
     e._phoneCtrlHandled = true;
+    e.preventDefault(); e.stopPropagation();
+    if(!PHONE_CLIP_PASTE_PC){
+      // Android's own paste: use whatever the phone clipboard holds instead of the PC's
+      queuePhoneControlCmd({type:'key', keycode:279, action:'tap'});
+      return true;
+    }
     focusPhoneImeProxy();
     PHONE_PASTE_EVENT_SEEN = false;
     clearTimeout(PHONE_PASTE_FALLBACK_TIMER);
     PHONE_PASTE_FALLBACK_TIMER = setTimeout(async () => {
       if(PHONE_PASTE_EVENT_SEEN || !PHONE_STATUS.running) return;
-      let txt = '';
-      if(navigator.clipboard && navigator.clipboard.readText){
-        try{ txt = await navigator.clipboard.readText(); }catch(err){}
-      }
+      const txt = await readPcClipboardText();
       if(txt){
         queuePhoneDirectText(txt, true);
       }else{
@@ -5485,6 +5540,10 @@ function handlePhoneCtrlShortcut(e){
     return true;
   }
   return false;
+}
+async function readPcClipboardText(){
+  if(!navigator.clipboard || !navigator.clipboard.readText) return '';
+  try{ return await navigator.clipboard.readText(); }catch(err){ return ''; }
 }
 function handlePhoneImeProxyKeydown(e){
   if(!PHONE_STATUS.running) return;
@@ -5986,7 +6045,8 @@ async function fitPopoutWindowToScreen(explicitW, explicitH){
     targetW = Math.max(320, cw + innerPad + chromeW);
     targetH = Math.max(320, ch + innerPad + barH + chromeH);
   }
-  try{ window.resizeTo(targetW, targetH); }catch(e){}
+  // Resizing is done by the backend via SetWindowPos; window.resizeTo is a no-op for --app
+  // windows and would double-apply the frame compensation if it ever worked.
   try{
     await api('/api/phone/window/resize', {
       session: PHONE_SESSION_ID,
@@ -6118,15 +6178,22 @@ $('#btnPhoneClipCopy').onclick = () => {
   if(!PHONE_CLIP_TEXT) return;
   copyText(PHONE_CLIP_TEXT, '已复制到电脑剪贴板');
 };
-const PHONE_CLIP_AUTO_KEY = 'droidbridge.phoneClipAuto';
+const PHONE_CLIP_AUTO_KEY = 'droidbridge.phoneClipAutoSync';
+const PHONE_CLIP_PASTE_PC_KEY = 'droidbridge.phoneClipPastePc';
+// Only an explicit "1" enables a switch, so existing users start from the new defaults
 try{
-  const savedClipAuto = localStorage.getItem(PHONE_CLIP_AUTO_KEY);
-  if(savedClipAuto === '0') PHONE_CLIP_AUTO = false;
+  PHONE_CLIP_AUTO = localStorage.getItem(PHONE_CLIP_AUTO_KEY) === '1';
+  PHONE_CLIP_PASTE_PC = localStorage.getItem(PHONE_CLIP_PASTE_PC_KEY) === '1';
 }catch(e){}
 $('#phoneClipAutoSync').checked = PHONE_CLIP_AUTO;
 $('#phoneClipAutoSync').onchange = e => {
   PHONE_CLIP_AUTO = !!e.target.checked;
   try{ localStorage.setItem(PHONE_CLIP_AUTO_KEY, PHONE_CLIP_AUTO ? '1' : '0'); }catch(err){}
+};
+$('#phoneClipPastePc').checked = PHONE_CLIP_PASTE_PC;
+$('#phoneClipPastePc').onchange = e => {
+  PHONE_CLIP_PASTE_PC = !!e.target.checked;
+  try{ localStorage.setItem(PHONE_CLIP_PASTE_PC_KEY, PHONE_CLIP_PASTE_PC ? '1' : '0'); }catch(err){}
 };
 const phoneStage = $('#phoneStagePanel');
 const hasDragFiles = e => !!(e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files'));
@@ -6214,7 +6281,9 @@ if(phoneImeProxy){
   });
   phoneImeProxy.addEventListener('input', e => {
     if(PHONE_DIRECT_COMPOSING || e.isComposing) return;
-    const val = phoneImeProxy.value;
+    // Prefer the event's own data over the whole value: the latter is only correct if the
+    // previous value was really cleared, which an IME may not honor.
+    const val = typeof e.data === 'string' && e.data ? e.data : phoneImeProxy.value;
     phoneImeProxy.value = '';
     if(val) queuePhoneDirectText(val, /[^\x20-\x7e]/.test(val));
   });
@@ -6222,6 +6291,8 @@ if(phoneImeProxy){
 }
 document.addEventListener('paste', e => {
   if(!isPhoneShortcutContext(e.target)) return;
+  // With the PC-clipboard switch off, the keydown already asked the phone to paste its own clipboard
+  if(!PHONE_CLIP_PASTE_PC) return;
   PHONE_PASTE_EVENT_SEEN = true;
   clearTimeout(PHONE_PASTE_FALLBACK_TIMER);
   e.preventDefault();
@@ -6252,10 +6323,8 @@ async function runPhoneContextAction(act){
   closePhoneContextMenu();
   if(!PHONE_STATUS.running) return;
   if(act === 'paste'){
-    let txt = '';
-    if(navigator.clipboard && navigator.clipboard.readText){
-      try{ txt = await navigator.clipboard.readText(); }catch(e){}
-    }
+    // This menu item always means "the PC clipboard", regardless of the Ctrl+V switch
+    const txt = await readPcClipboardText();
     if(txt){
       queuePhoneDirectText(txt, true);
     }else{

@@ -3297,10 +3297,16 @@ class Handler(BaseHTTPRequestHandler):
             win_url = f"{base_url}?phone_window={session_id}"
             focused = False
             window_error = ""
+            already_attached = int(st.get("clients") or 0) > 0
             if popout:
                 win_title = f"{name} · DroidBridge 手机应用"
                 focused = focus_window_by_title(win_title)
-                if not focused:
+                if focused or already_attached:
+                    # A page is already streaming this session; a second window would fight it for
+                    # video. The first branch also covers a window whose title no longer matches.
+                    if not focused:
+                        focus_any_ui_window()
+                else:
                     open_w = win_w or 510
                     open_h = win_h or 947
                     try:
@@ -3315,6 +3321,7 @@ class Handler(BaseHTTPRequestHandler):
                 "status": st,
                 "window_url": win_url,
                 "focused_existing": focused,
+                "already_attached": already_attached,
                 "window_error": window_error,
                 "warning": st.get("warning", ""),
                 "win_w": win_w,
@@ -3823,6 +3830,27 @@ def focus_window_by_title(target_title: str, user32=None) -> bool:
     u32.SetForegroundWindow.argtypes = [wintypes.HWND]
     u32.SetForegroundWindow.restype = wintypes.BOOL
 
+    if u32.IsIconic(hwnd):
+        u32.ShowWindow(hwnd, 9)
+    u32.SetForegroundWindow(hwnd)
+    return True
+
+
+def focus_any_ui_window(user32=None) -> bool:
+    """Bring one of DroidBridge's browser windows to the front without matching a title."""
+    if os.name != "nt":
+        return False
+    u32 = user32 or ctypes.WinDLL("user32", use_last_error=True)
+    windows = _find_ui_windows(u32)
+    if not windows:
+        return False
+    u32.IsIconic.argtypes = [wintypes.HWND]
+    u32.IsIconic.restype = wintypes.BOOL
+    u32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    u32.ShowWindow.restype = wintypes.BOOL
+    u32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    u32.SetForegroundWindow.restype = wintypes.BOOL
+    hwnd = windows[0]
     if u32.IsIconic(hwnd):
         u32.ShowWindow(hwnd, 9)
     u32.SetForegroundWindow(hwnd)
