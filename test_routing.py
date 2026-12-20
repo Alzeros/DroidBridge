@@ -331,6 +331,45 @@ class RoutingTests(unittest.TestCase):
         self.client_owner = (5151, new_exe.name, str(new_exe))
         self.assertEqual(self.post("127.0.0.1"), (200, b"prompt"))
 
+    def test_gateway_whitelist_defaults_on_and_can_be_disabled_then_restored(self):
+        cfg = droidbridge.load_config()
+        self.assertIs(cfg["proxy"]["app_whitelist_enabled"], True)
+
+        unregistered = self.app_path.with_name("other-tool.exe")
+        self.client_owner = (5151, unregistered.name, str(unregistered))
+        self.assert_proxy_disconnects(b"CONNECT localhost:443 HTTP/1.1\r\nHost: localhost:443\r\n\r\n")
+        self.assertEqual(self.upstream.requests, [])
+
+        cfg["proxy"]["app_whitelist_enabled"] = False
+        droidbridge.save_config(cfg)
+        self.assertEqual(self.post("127.0.0.1"), (200, b"prompt"))
+
+        # Even an unidentifiable local client is allowed once the whitelist is off.
+        with patch.object(droidbridge, "_proxy_events", []) as events:
+            self.client_owner = (0, "", "")
+            self.assertEqual(self.post("127.0.0.1"), (200, b"prompt"))
+            self.assertEqual([e for e in events if e["action"] == "REJECT"], [])
+
+        cfg["proxy"]["app_whitelist_enabled"] = True
+        droidbridge.save_config(cfg)
+        self.client_owner = (5151, unregistered.name, str(unregistered))
+        self.assert_proxy_disconnects(b"CONNECT localhost:443 HTTP/1.1\r\nHost: localhost:443\r\n\r\n")
+        self.assertEqual(self.upstream.requests, [])
+
+    def test_settings_api_toggles_app_whitelist(self):
+        status, result = self.api_post("/api/settings", {"proxy": {"app_whitelist_enabled": False}})
+        self.assertEqual(status, 200)
+        self.assertIs(result["state"]["proxy"]["app_whitelist_enabled"], False)
+        self.assertIs(droidbridge.load_config()["proxy"]["app_whitelist_enabled"], False)
+
+        status, result = self.api_post("/api/settings", {"proxy": {"app_whitelist_enabled": "yes"}})
+        self.assertEqual((status, result["error"]), (400, "应用白名单开关必须为布尔值"))
+        self.assertIs(droidbridge.load_config()["proxy"]["app_whitelist_enabled"], False)
+
+        status, result = self.api_post("/api/settings", {"proxy": {"app_whitelist_enabled": True}})
+        self.assertEqual(status, 200)
+        self.assertIs(result["state"]["proxy"]["app_whitelist_enabled"], True)
+
     def test_http_body_and_target_on_each_route(self):
         self.assertEqual(self.post("127.0.0.1"), (200, b"prompt"))
         self.assertEqual(self.post("localhost"), (200, b"prompt"))

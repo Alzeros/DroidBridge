@@ -76,6 +76,7 @@ DEFAULT_CONFIG = {
         "listen_port": 10086,
         "rules_file": "rules.yaml",
         "enabled": True,
+        "app_whitelist_enabled": True,
     },
     "apps": [],
     "phone_apps": [],
@@ -2539,6 +2540,7 @@ class ProxyServer(ThreadingHTTPServer):
         self._cfg_cache = None
         self._registered_app_paths = frozenset()
         self._inheriting_app_paths = frozenset()
+        self._app_whitelist_enabled = True
         self._route_cache_key = None
         self._route_cache_table = None
         super().__init__(server_address, RequestHandlerClass, bind_and_activate)
@@ -2549,6 +2551,7 @@ class ProxyServer(ThreadingHTTPServer):
             self._cfg_cache = None
             self._registered_app_paths = frozenset()
             self._inheriting_app_paths = frozenset()
+            self._app_whitelist_enabled = True
             self._route_cache_key = None
             self._route_cache_table = None
 
@@ -2568,18 +2571,22 @@ class ProxyServer(ThreadingHTTPServer):
                         inheriting_paths.add(path)
             self._registered_app_paths = frozenset(paths)
             self._inheriting_app_paths = frozenset(inheriting_paths)
+            self._app_whitelist_enabled = cfg["proxy"].get("app_whitelist_enabled") is not False
             self._cfg_cache = cfg
             self._cfg_cache_key = cfg_key
         return self._cfg_cache
 
     def authorized_ancestors(self, client: conn_tracker.TcpProcessOwner) -> list[dict] | None:
-        if client.pid <= 0 or not client.path:
-            return None
         try:
             with _config_lock:
                 self._cached_config()
+                whitelist_enabled = self._app_whitelist_enabled
                 registered_paths = self._registered_app_paths
                 inheriting_paths = self._inheriting_app_paths
+            if not whitelist_enabled:
+                return _conn_registry.resolve_client_ancestors(client)
+            if client.pid <= 0 or not client.path:
+                return None
             if _matches_app_path(client.path, registered_paths):
                 return _conn_registry.resolve_client_ancestors(client)
             if inheriting_paths:
@@ -3465,6 +3472,14 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json({"ok": False, "error": str(exc)}, 400)
                     return
 
+            new_app_whitelist_enabled = None
+            if "app_whitelist_enabled" in incoming:
+                raw_whitelist = incoming["app_whitelist_enabled"]
+                if not isinstance(raw_whitelist, bool):
+                    self.send_json({"ok": False, "error": "应用白名单开关必须为布尔值"}, 400)
+                    return
+                new_app_whitelist_enabled = raw_whitelist
+
             restart_router = False
             with _config_lock:
                 cfg = load_config()
@@ -3479,6 +3494,8 @@ class Handler(BaseHTTPRequestHandler):
                     cfg["proxy"]["rules_file"] = new_rules_file
                 if "enabled" in incoming:
                     cfg["proxy"]["enabled"] = bool(incoming["enabled"])
+                if new_app_whitelist_enabled is not None:
+                    cfg["proxy"]["app_whitelist_enabled"] = new_app_whitelist_enabled
                 if new_adb_path is not None:
                     cfg["adb_path"] = new_adb_path
                 if new_adb_serial is not None:

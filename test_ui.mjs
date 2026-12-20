@@ -25,6 +25,7 @@ const state = {
     port: 5038,
     listen_port: 10086,
     rules_file: 'rules.yaml',
+    app_whitelist_enabled: true,
   },
   proxy_online: true,
   proxy_url: 'http://127.0.0.1:10086',
@@ -702,7 +703,9 @@ async function startServer() {
     if (url.pathname === '/api/settings') {
       let body = '';
       for await (const chunk of req) body += chunk;
-      requests.push({ path: url.pathname, body: body ? JSON.parse(body) : {} });
+      const parsed = body ? JSON.parse(body) : {};
+      requests.push({ path: url.pathname, body: parsed });
+      if (parsed.proxy && typeof parsed.proxy === 'object') Object.assign(state.proxy, parsed.proxy);
       res.end(JSON.stringify({ ok: true, state }));
       return;
     }
@@ -1086,6 +1089,66 @@ test('DroidBridge dashboard keeps ADB settings independent from proxy settings',
     assert.deepEqual(Object.keys(saved.body.proxy).sort(), [
       'enabled', 'host', 'listen_port', 'port', 'rules_file',
     ]);
+  });
+
+  await t.test('app whitelist toggle defaults on and can be switched off from proxy settings', async () => {
+    await browser.evaluate("document.querySelector('#navSettings').click()");
+    await browser.waitFor("document.querySelector('#viewSettings').hidden === false");
+    const initial = await browser.evaluate(`(() => ({
+      checked: document.querySelector('#appWhitelistEnabled').checked,
+      hint: document.querySelector('#appWhitelistHint').textContent,
+    }))()`);
+    assert.equal(initial.checked, true);
+    assert.match(initial.hint, /已开启/);
+
+    await browser.evaluate("document.querySelector('#appWhitelistEnabled').click()");
+    const deadline = Date.now() + 5000;
+    let saved;
+    while (Date.now() < deadline) {
+      saved = requests.findLast((request) =>
+        request.path === '/api/settings' && request.body.proxy?.app_whitelist_enabled === false);
+      if (saved) break;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.ok(saved, 'whitelist toggle request was sent');
+    assert.deepEqual(saved.body, { proxy: { app_whitelist_enabled: false } });
+    await browser.waitFor("document.querySelector('#appWhitelistHint').textContent.includes('已关闭')");
+    const off = await browser.evaluate(`(() => ({
+      checked: document.querySelector('#appWhitelistEnabled').checked,
+      hint: document.querySelector('#appWhitelistHint').textContent,
+      state: document.querySelector('#appWhitelistState').textContent,
+      cardOpen: document.querySelector('#appWhitelistCard').classList.contains('is-open'),
+    }))()`);
+    assert.equal(off.checked, false);
+    assert.match(off.hint, /已关闭/);
+    assert.equal(off.state, '已关闭');
+    assert.equal(off.cardOpen, true);
+    if (process.env.DROIDBRIDGE_UI_SHOT_WHITELIST_OFF) {
+      const screenshot = await browser.send('Page.captureScreenshot', { format: 'png' });
+      await writeFile(process.env.DROIDBRIDGE_UI_SHOT_WHITELIST_OFF, Buffer.from(screenshot.data, 'base64'));
+    }
+
+    await browser.evaluate("document.querySelector('#appWhitelistEnabled').click()");
+    const restoreDeadline = Date.now() + 5000;
+    let restored;
+    while (Date.now() < restoreDeadline) {
+      restored = requests.findLast((request) =>
+        request.path === '/api/settings' && request.body.proxy?.app_whitelist_enabled === true);
+      if (restored) break;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.ok(restored, 'whitelist restore request was sent');
+    await browser.waitFor("document.querySelector('#appWhitelistHint').textContent.includes('已开启')");
+    const on = await browser.evaluate(`(() => ({
+      checked: document.querySelector('#appWhitelistEnabled').checked,
+      stateValue: STATE.proxy.app_whitelist_enabled,
+      state: document.querySelector('#appWhitelistState').textContent,
+      cardOpen: document.querySelector('#appWhitelistCard').classList.contains('is-open'),
+    }))()`);
+    assert.equal(on.checked, true);
+    assert.equal(on.stateValue, true);
+    assert.equal(on.state, '已开启');
+    assert.equal(on.cardOpen, false);
   });
 
   await t.test('saves adb path independently from the ADB panel', async () => {

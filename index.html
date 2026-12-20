@@ -988,36 +988,60 @@
 
   /* View 5: Settings & ADB */
   .settings-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px;align-items:start}
-  .adb-row{display:grid;grid-template-columns:46px minmax(0,1fr);gap:var(--space-2);padding:6px 0;font-size:13px;align-items:center}
-  .adb-key{color:hsl(var(--muted))}
+  .settings-panel .panel-body{display:flex;flex-direction:column;gap:16px;padding:16px}
+  .settings-section{display:flex;flex-direction:column;gap:10px;min-width:0}
+  .settings-section + .settings-section{padding-top:16px;border-top:1px solid hsl(var(--line))}
+  .settings-section-head{display:flex;align-items:baseline;justify-content:space-between;gap:6px 12px;flex-wrap:wrap}
+  .settings-section-title{font-size:12px;font-weight:650;letter-spacing:.06em;color:hsl(var(--muted))}
+  .settings-section-note{font-size:12px;color:hsl(var(--subtle))}
+  .kv-list{border:1px solid hsl(var(--line));border-radius:var(--radius-md);background:hsl(var(--surface-soft));overflow:hidden}
+  .adb-row{display:grid;grid-template-columns:64px minmax(0,1fr);gap:12px;padding:9px 12px;font-size:13px;align-items:center}
+  .kv-list .adb-row + .adb-row{border-top:1px solid hsl(var(--line) / .7)}
+  .adb-key{color:hsl(var(--muted));font-size:12.5px}
   .adb-val{min-width:0;color:hsl(var(--text));word-break:break-word}
   .adb-path-wrap{display:flex;align-items:center;gap:6px;min-width:0}
   .adb-path{min-width:0;font-family:ui-monospace,Consolas,"Cascadia Code",monospace;font-size:var(--text-xs);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   #adbSourceBadge{flex:none}
   .adb-forward{font-family:ui-monospace,Consolas,"Cascadia Code",monospace;font-size:var(--text-xs);line-height:1.65}
-  .adb-actions{display:flex;gap:var(--space-2);margin-top:var(--space-3);flex-wrap:wrap}
-  .adb-actions .btn{flex:1;min-width:96px}
+  .adb-actions{display:grid;grid-template-columns:repeat(auto-fit,minmax(118px,1fr));gap:8px}
+  .adb-actions .btn{width:100%}
   .divider{height:1px;background:hsl(var(--line));margin:16px 0}
   .two-col{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
   .field-label{display:block;margin-bottom:var(--space-3);font-size:12.5px;color:hsl(var(--muted))}
+  .settings-panel .field-label{margin-bottom:0}
   .field-input{
     display:block;width:100%;margin-top:5px;padding:8px 10px;border:1px solid hsl(var(--line));
     border-radius:var(--radius-sm);background:hsl(var(--surface-soft));color:hsl(var(--text));font-size:13px;outline:none;
+    transition:border-color var(--transition),box-shadow var(--transition);
   }
-  .field-input:focus{border-color:hsl(var(--primary))}
+  .field-input.compact{margin-top:0;padding:6px 9px}
+  .field-input:focus{border-color:hsl(var(--primary));box-shadow:0 0 0 3px hsl(var(--primary) / .12)}
   .field-help{margin:-4px 0 var(--space-3);color:hsl(var(--muted));font-size:12px;line-height:1.55}
+  .settings-panel .field-help{margin:0}
+  .setting-card{
+    display:flex;align-items:center;justify-content:space-between;gap:14px;padding:12px 14px;
+    border:1px solid hsl(var(--line));border-radius:var(--radius-md);background:hsl(var(--surface-soft));
+    transition:border-color var(--transition),background var(--transition);
+  }
+  .setting-card.is-open{border-color:hsl(var(--amber) / .35);background:hsl(var(--amber-soft))}
+  .setting-card-main{min-width:0;display:flex;flex-direction:column;gap:5px}
+  .setting-card-title{display:flex;align-items:center;gap:6px 8px;flex-wrap:wrap;font-size:13px;font-weight:600;color:hsl(var(--text))}
+  .setting-card-desc{margin:0;font-size:12px;line-height:1.55;color:hsl(var(--muted))}
+  .setting-card.is-open .setting-card-desc{color:hsl(var(--amber))}
   .inline-actions{display:flex;justify-content:flex-end;gap:var(--space-2);margin-top:var(--space-3)}
+  .settings-panel .inline-actions{margin-top:0}
   .inspect{
     margin-top:var(--space-3);padding:9px 11px;border-radius:var(--radius-sm);font-size:12.5px;
     background:hsl(var(--surface-soft));border:1px solid hsl(var(--line));color:hsl(var(--muted));word-break:break-word;
   }
+  .settings-panel .inspect{margin-top:0}
   .inspect.good{background:hsl(var(--green-soft));border-color:hsl(var(--green) / .2);color:hsl(var(--green))}
   .inspect.bad{background:hsl(var(--red-soft));border-color:hsl(var(--red) / .2);color:hsl(var(--red))}
   .inspect.warn{background:hsl(var(--amber-soft));border-color:hsl(var(--amber) / .2);color:hsl(var(--amber))}
   .tester-body .inspect{margin-top:0}
   .service-box{
     display:flex;align-items:center;justify-content:space-between;gap:12px;
-    padding:12px 13px;border-radius:10px;background:hsl(var(--surface-soft));border:1px solid hsl(var(--line));
+    padding:12px 14px;border-radius:var(--radius-md);background:hsl(var(--surface-soft));border:1px solid hsl(var(--line));
   }
   .service-box strong{display:block;font-size:13px}
   .service-box p{margin:2px 0 0;font-size:12px;color:hsl(var(--muted))}
@@ -1677,69 +1701,118 @@
     </div>
 
     <div class="settings-grid">
-      <section class="panel" id="adbPanel">
+      <section class="panel settings-panel" id="adbPanel">
         <div class="panel-head">
           <div class="panel-title"><span class="panel-mark">ADB</span><h3>手机连接与端口转发</h3></div>
           <span class="badge" id="adbSummaryBadge">检测中</span>
         </div>
         <div class="panel-body">
-          <div class="adb-row"><span class="adb-key">adb</span><span class="adb-val adb-path-wrap"><span class="adb-path" id="adbPath">检测中…</span><span class="badge" id="adbSourceBadge" hidden></span></span></div>
-          <div class="adb-row"><span class="adb-key">设备</span><span class="adb-val" id="adbDevices">—</span></div>
-          <div class="adb-row" id="adbDevicePickerRow" hidden>
-            <span class="adb-key">目标</span>
-            <select class="field-input" id="adbDeviceSelect" aria-label="选择目标设备" style="margin-top:0;padding:5px 8px"></select>
+          <div class="settings-section">
+            <div class="settings-section-head">
+              <span class="settings-section-title">连接状态</span>
+              <span class="settings-section-note">全程手动，不会自动建立转发</span>
+            </div>
+            <div class="kv-list">
+              <div class="adb-row"><span class="adb-key">adb</span><span class="adb-val adb-path-wrap"><span class="adb-path" id="adbPath">检测中…</span><span class="badge" id="adbSourceBadge" hidden></span></span></div>
+              <div class="adb-row"><span class="adb-key">设备</span><span class="adb-val" id="adbDevices">—</span></div>
+              <div class="adb-row" id="adbDevicePickerRow" hidden>
+                <span class="adb-key">目标</span>
+                <select class="field-input compact" id="adbDeviceSelect" aria-label="选择目标设备"></select>
+              </div>
+              <div class="adb-row"><span class="adb-key">转发</span><span class="adb-val adb-forward" id="adbForwards">—</span></div>
+            </div>
+            <div class="adb-actions">
+              <button class="btn primary" id="btnAdbForward" type="button">建立转发</button>
+              <button class="btn danger" id="btnAdbUnforward" type="button">删除转发</button>
+              <button class="btn" id="btnAdbRefresh" type="button">刷新状态</button>
+            </div>
+            <div class="inspect" id="adbHint" hidden></div>
           </div>
-          <div class="adb-row"><span class="adb-key">转发</span><span class="adb-val adb-forward" id="adbForwards">—</span></div>
-          <div class="adb-actions">
-            <button class="btn primary" id="btnAdbForward" type="button">建立转发</button>
-            <button class="btn danger" id="btnAdbUnforward" type="button">删除转发</button>
-            <button class="btn" id="btnAdbRefresh" type="button">刷新状态</button>
-          </div>
-          <div class="inspect" id="adbHint" hidden></div>
-          <div class="divider"></div>
-          <label class="field-label" for="sAdbPath">adb 可执行文件路径（留空优先使用系统 PATH，找不到则自动用内置预置 adb）
-            <input class="field-input" id="sAdbPath" placeholder="留空自动识别（PATH → 内置预置 adb）">
-          </label>
-          <div class="inline-actions">
-            <button class="btn tiny primary" id="btnAdbSettingsSave" type="button">保存 ADB 路径</button>
+
+          <div class="settings-section">
+            <div class="settings-section-head">
+              <span class="settings-section-title">adb 可执行文件</span>
+              <span class="settings-section-note">留空时按 系统 PATH → 内置预置 adb 识别</span>
+            </div>
+            <label class="field-label" for="sAdbPath">自定义路径（可选）
+              <input class="field-input" id="sAdbPath" placeholder="留空自动识别（PATH → 内置预置 adb）">
+            </label>
+            <div class="inline-actions">
+              <button class="btn tiny primary" id="btnAdbSettingsSave" type="button">保存 ADB 路径</button>
+            </div>
           </div>
         </div>
       </section>
 
-      <section class="panel" id="proxyPanel">
+      <section class="panel settings-panel" id="proxyPanel">
         <div class="panel-head">
           <div class="panel-title"><span class="panel-mark chain">NET</span><h3>网关与上游端口</h3></div>
           <span class="badge" id="proxyPanelBadge">检测中</span>
         </div>
         <div class="panel-body">
-          <div class="two-col">
-            <label class="field-label" for="sHost">手机上游主机
-              <input class="field-input" id="sHost" placeholder="127.0.0.1">
-            </label>
-            <label class="field-label" for="sPort">手机上游端口
-              <input class="field-input" id="sPort" type="number" placeholder="5038">
-            </label>
-          </div>
-          <div class="two-col">
-            <label class="field-label" for="sListenPort">DroidBridge 网关端口
-              <input class="field-input" id="sListenPort" type="number" placeholder="10086">
-            </label>
-            <label class="field-label" for="sRulesFile">分流规则文件
-              <input class="field-input" id="sRulesFile" placeholder="rules.yaml">
-            </label>
-          </div>
-          <div class="field-help">所有请求统一进入本地分流网关，由规则文件决定 DIRECT 或 PROXY。</div>
-          <div class="inspect" id="settingsHint"></div>
-          <div class="inline-actions">
-            <button class="btn tiny primary" id="btnSettingsSave" type="button">保存网关设置</button>
-          </div>
-          <div class="divider"></div>
-          <div class="service-box">
-            <div>
-              <strong id="serviceStatusTitle">本地服务运行中</strong>
-              <p id="serviceStatusDesc">配置保存在 config.json</p>
+          <div class="settings-section">
+            <div class="settings-section-head">
+              <span class="settings-section-title">手机上游</span>
+              <span class="settings-section-note">手机端代理经 ADB 映射到本机</span>
             </div>
-            <button type="button" class="btn danger tiny" id="btnSettingsQuit" style="flex:none" hidden>彻底退出服务</button>
+            <div class="two-col">
+              <label class="field-label" for="sHost">主机
+                <input class="field-input" id="sHost" placeholder="127.0.0.1">
+              </label>
+              <label class="field-label" for="sPort">端口
+                <input class="field-input" id="sPort" type="number" placeholder="5038">
+              </label>
+            </div>
+          </div>
+
+          <div class="settings-section">
+            <div class="settings-section-head">
+              <span class="settings-section-title">本地网关</span>
+              <span class="settings-section-note">仅监听本机回环地址</span>
+            </div>
+            <div class="two-col">
+              <label class="field-label" for="sListenPort">网关端口
+                <input class="field-input" id="sListenPort" type="number" placeholder="10086">
+              </label>
+              <label class="field-label" for="sRulesFile">分流规则文件
+                <input class="field-input" id="sRulesFile" placeholder="rules.yaml">
+              </label>
+            </div>
+            <div class="field-help">所有请求统一进入本地分流网关，由规则文件决定 DIRECT 或 PROXY。</div>
+            <div class="inspect" id="settingsHint"></div>
+            <div class="inline-actions">
+              <button class="btn tiny primary" id="btnSettingsSave" type="button">保存网关设置</button>
+            </div>
+          </div>
+
+          <div class="settings-section">
+            <div class="settings-section-head">
+              <span class="settings-section-title">访问控制</span>
+              <span class="settings-section-note">关闭后本机任意进程均可使用网关</span>
+            </div>
+            <div class="setting-card" id="appWhitelistCard">
+              <div class="setting-card-main">
+                <div class="setting-card-title">
+                  <span>仅允许应用台登记的应用使用网关</span>
+                  <span class="badge good" id="appWhitelistState">已开启</span>
+                </div>
+                <p class="setting-card-desc" id="appWhitelistHint">已开启：只有应用台登记的应用及其授权子进程可以连接本地网关。</p>
+              </div>
+              <label class="toggle" title="关闭后，本机任意进程都可以连接本地网关">
+                <input type="checkbox" id="appWhitelistEnabled" aria-label="仅允许应用台登记的应用使用网关">
+                <span class="toggle-track"><span class="toggle-thumb"></span></span>
+              </label>
+            </div>
+          </div>
+
+          <div class="settings-section">
+            <div class="service-box">
+              <div>
+                <strong id="serviceStatusTitle">本地服务运行中</strong>
+                <p id="serviceStatusDesc">配置保存在 config.json</p>
+              </div>
+              <button type="button" class="btn danger tiny" id="btnSettingsQuit" style="flex:none" hidden>彻底退出服务</button>
+            </div>
           </div>
         </div>
       </section>
@@ -3702,6 +3775,15 @@ function render(){
        : '本地网关未监听');
   $('#proxyEnabled').checked = !!p.enabled;
   $('#mobileProxyEnabled').checked = !!p.enabled;
+  const appWhitelistOn = p.app_whitelist_enabled !== false;
+  $('#appWhitelistEnabled').checked = appWhitelistOn;
+  $('#appWhitelistHint').textContent = appWhitelistOn
+    ? '已开启：只有应用台登记的应用及其授权子进程可以连接本地网关。'
+    : '已关闭：本机任意进程都可以连接本地网关（仅监听回环地址）。';
+  const appWhitelistState = $('#appWhitelistState');
+  appWhitelistState.textContent = appWhitelistOn ? '已开启' : '已关闭';
+  appWhitelistState.className = 'badge ' + (appWhitelistOn ? 'good' : 'warn');
+  $('#appWhitelistCard').classList.toggle('is-open', !appWhitelistOn);
 
   const proxyBadge = $('#proxyPanelBadge');
   proxyBadge.textContent = !p.enabled ? '已关闭' : (STATE.proxy_online ? `在线 · ${STATE.proxy_latency_ms}ms` : '离线');
@@ -4385,6 +4467,24 @@ async function toggleProxyEnabled(enabled, checkbox){
     checkbox.checked = !enabled;
     toast('切换失败', {type:'err'});
     log('切换应用网关失败: '+err, 'err');
+  }
+}
+async function toggleAppWhitelist(enabled, checkbox){
+  try{
+    const r = await api('/api/settings', {proxy:{app_whitelist_enabled: enabled}});
+    if(!r.ok){
+      checkbox.checked = !enabled;
+      toast(r.error||'切换失败', {type:'err'});
+      log('切换应用白名单失败: '+(r.error||''), 'err');
+      return;
+    }
+    STATE = r.state; render();
+    log(enabled ? '应用白名单已开启' : '应用白名单已关闭：本机任意进程可连接网关', 'info');
+    toast(enabled ? '已仅允许应用台登记的应用使用网关' : '已关闭应用白名单，本机任意进程均可使用网关', {type: enabled ? 'ok' : 'info'});
+  }catch(err){
+    checkbox.checked = !enabled;
+    toast('切换失败', {type:'err'});
+    log('切换应用白名单失败: '+err, 'err');
   }
 }
 async function quitService(){
@@ -5978,6 +6078,7 @@ $('#appSort').onchange = e => { APP_SORT = e.target.value; renderGrid(); };
 
 $('#proxyEnabled').onchange = e => toggleProxyEnabled(e.target.checked, e.target);
 $('#mobileProxyEnabled').onchange = e => toggleProxyEnabled(e.target.checked, e.target);
+$('#appWhitelistEnabled').onchange = e => toggleAppWhitelist(e.target.checked, e.target);
 $('#btnQuitService').onclick = quitService;
 $('#btnSettingsQuit').onclick = quitService;
 
